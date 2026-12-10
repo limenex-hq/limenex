@@ -141,7 +141,7 @@ Open `.limenex/state.json` to inspect recorded state at any time:
 }
 ```
 
-> For a full worked example — agent intent, escalation handling, approval loop, and integration with LangGraph — see [`examples/langgraph_example.ipynb`](https://github.com/limenex-hq/limenex/tree/main/examples).
+> For full worked examples — agent intent, escalation handling, approval loop, and framework integration — see [`examples/langgraph_example.ipynb`](https://github.com/limenex-hq/limenex/tree/main/examples) (LangGraph) and [`examples/crewai_example.ipynb`](https://github.com/limenex-hq/limenex/tree/main/examples) (CrewAI multi-agent crew with per-agent spend limits).
  
 ---
 ## Contributing
