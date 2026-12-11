@@ -26,6 +26,7 @@ from .policy import (
 __all__ = [
     "AuditLogger",
     "LimenexConfigError",
+    "LimenexAsyncError",
     "BlockedError",
     "EscalationRequired",
     "EvaluationResult",
@@ -75,6 +76,10 @@ class LimenexConfigError(Exception):
     non-string param value for a set operator, or agent_id_param absent
     from decorated skill arguments.
     """
+
+
+class LimenexAsyncError(LimenexConfigError):
+    """Raised when a sync governed skill is called from a running event loop."""
 
 
 class BlockedError(Exception):
@@ -461,6 +466,7 @@ class PolicyEngine:
             BlockedError:           Verdict is BLOCK — skill was not executed.
             EscalationRequired:     Verdict is ESCALATE — skill was not executed.
             LimenexConfigError:     agent_id_param not found in skill arguments.
+            LimenexAsyncError:      Sync skill called from a running event loop.
             UnregisteredSkillError: skill_id not registered in policy_store.
         """
 
@@ -526,6 +532,17 @@ class PolicyEngine:
                         ret = fn(*args, **kwargs)
                         await self.record(result)
                         return ret
+
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise LimenexAsyncError(
+                            f"Sync @governed skill '{skill_id}' cannot be called "
+                            "from a running event loop. Define the skill with "
+                            "async def and await it instead."
+                        )
 
                     return asyncio.run(_run())
 

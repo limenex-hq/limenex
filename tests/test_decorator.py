@@ -24,6 +24,7 @@ import pytest
 from limenex.core.engine import (
     BlockedError,
     EscalationRequired,
+    LimenexAsyncError,
     LimenexConfigError,
     PolicyEngine,
 )
@@ -163,6 +164,20 @@ async def test_async_skill_raises_escalation_required():
 # ---------------------------------------------------------------------------
 # Sync skill — ALLOW / BLOCK / ESCALATE
 # ---------------------------------------------------------------------------
+
+
+async def test_sync_skill_in_running_loop_raises_actionable_error():
+    engine, store = make_engine(policies=[allow_policy()])
+
+    @engine.governed("test_skill")
+    def my_skill(agent_id: str) -> None:
+        pytest.fail("The sync skill must not execute inside a running event loop.")
+
+    message = r"running event loop.*async def.*await"
+    with pytest.raises(LimenexAsyncError, match=message):
+        my_skill(agent_id="agent_1")
+
+    assert store.recorded == []
 
 
 def test_sync_skill_executes_on_allow():
