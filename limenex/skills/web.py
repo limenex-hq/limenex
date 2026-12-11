@@ -119,20 +119,25 @@ def make_post(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
         """
         arguments = dict(agent_id=agent_id, destination=destination, payload=payload)
 
-        def prepare(owned):
-            destination = owned["destination"]
-            if destination not in registry:
-                raise UnregisteredExecutorError(POST_SKILL_ID, destination)
-            executor = registry[destination]
-            return lambda: executor(payload=owned["payload"])
-
         return await engine._execute(
             POST_SKILL_ID,
             agent_id,
             arguments,
-            prepare,
+            None,
             {"BLOCK", "ESCALATE"},
             registry=True,
+            route=route,
         )
 
+    def select(selector):
+        if selector not in registry:
+            raise UnregisteredExecutorError(POST_SKILL_ID, selector)
+        return registry[selector]
+
+    def invoke(executor, owned):
+        return executor(payload=owned["payload"])
+
+    route = engine._bind_route(
+        post, POST_SKILL_ID, "agent_id", "destination", select, invoke
+    )
     return post

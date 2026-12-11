@@ -140,20 +140,25 @@ def make_send(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
             agent_id=agent_id, channel=channel, recipient=recipient, text=text
         )
 
-        def prepare(owned):
-            channel = owned["channel"]
-            if channel not in registry:
-                raise UnregisteredExecutorError(SEND_SKILL_ID, channel)
-            executor = registry[channel]
-            return lambda: executor(recipient=owned["recipient"], text=owned["text"])
-
         return await engine._execute(
             SEND_SKILL_ID,
             agent_id,
             arguments,
-            prepare,
+            None,
             {"BLOCK", "ESCALATE"},
             registry=True,
+            route=route,
         )
 
+    def select(selector):
+        if selector not in registry:
+            raise UnregisteredExecutorError(SEND_SKILL_ID, selector)
+        return registry[selector]
+
+    def invoke(executor, owned):
+        return executor(recipient=owned["recipient"], text=owned["text"])
+
+    route = engine._bind_route(
+        send, SEND_SKILL_ID, "agent_id", "channel", select, invoke
+    )
     return send

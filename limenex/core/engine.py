@@ -8,6 +8,7 @@ import asyncio
 import functools
 import inspect
 import json
+import traceback
 import warnings
 from collections.abc import Collection
 from contextlib import contextmanager
@@ -17,6 +18,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Awaitable, Callable, Protocol, cast, get_args
 from uuid import uuid4
 
+from ._bindings import CallRoute, ExecutorBindings, policy_occurrences
+from .pending import _decode_kwargs
 from .policy import (
     _NUMERIC_OPERATOR_FNS,
     _SET_OPERATOR_FNS,
@@ -29,6 +32,7 @@ from .policy import (
     PolicyStore,
     ReservationCheck,
     ReservationRequest,
+    ReservationTransitionError,
     SemanticPolicy,
     StateStore,
     UnregisteredSkillError,
@@ -174,6 +178,7 @@ class EvaluationResult:
     replayed: bool = False
     may_dispatch: bool = False
     pending_id: str | None = None
+    resolution: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.verdict != "ALLOW" and self.triggered_by is None:
@@ -235,18 +240,54 @@ def _policy_text(policy):
     return json.dumps(fields, sort_keys=True, allow_nan=False)
 
 
-def _result(skill, agent, decision, text):
-    policy = None
-    if decision.verdict != "ALLOW":
-        if text is None:
-            raise LimenexConfigError("Historical triggering policy is unavailable.")
-        fields = json.loads(text)
-        if "rule" in fields:
-            policy = SemanticPolicy(**fields)
+def _edited_arguments(signature, edited):
+    """Accept the parameter-name mapping exposed by PendingRecord.kwargs."""
+    if edited.keys() - signature.parameters.keys():
+        raise TypeError(
+            "Unknown edited parameter; put extra keywords in the **kwargs mapping."
+        )
+    values = {}
+    for name, param in signature.parameters.items():
+        if name in edited:
+            value = edited[name]
+        elif param.default is not inspect.Parameter.empty:
+            value = _decode_kwargs(
+                _identity_bytes({name: param.default}).decode("ascii")
+            )[name]
+        elif param.kind == inspect.Parameter.VAR_POSITIONAL:
+            value = ()
+        elif param.kind == inspect.Parameter.VAR_KEYWORD:
+            value = {}
         else:
-            if fields.get("values") is not None:
-                fields["values"] = frozenset(fields["values"])
-            policy = DeterministicPolicy(**fields)
+            raise TypeError(f"Missing required parameter: {name}")
+        if param.kind == inspect.Parameter.VAR_POSITIONAL and type(value) is not tuple:
+            raise TypeError(f"{name} must be a tuple of positional arguments.")
+        if param.kind == inspect.Parameter.VAR_KEYWORD and type(value) is not dict:
+            raise TypeError(f"{name} must be a mapping of keyword arguments.")
+        values[name] = value
+    call = inspect.BoundArguments(signature, values)
+    rebound = signature.bind(*call.args, **call.kwargs)
+    rebound.apply_defaults()
+    if _identity_bytes(dict(rebound.arguments)) != _identity_bytes(values):
+        raise TypeError(
+            "Edited arguments do not round-trip through the skill signature."
+        )
+    return values
+
+
+def _historical_policy(text):
+    if text is None:
+        raise LimenexConfigError("Historical triggering policy is unavailable.")
+    fields = json.loads(text)
+    if "rule" in fields:
+        return SemanticPolicy(**fields)
+    if fields.get("values") is not None:
+        fields["values"] = frozenset(fields["values"])
+    return DeterministicPolicy(**fields)
+
+
+def _result(skill, agent, decision, text):
+    policy = _historical_policy(text) if decision.verdict != "ALLOW" else None
     hold = decision.reservation
     return EvaluationResult(
         decision.verdict,
@@ -305,6 +346,9 @@ class PolicyEngine:
             "limenex_legacy_dispatch_args", default=None
         )
         self._legacy_warned = False
+        self._routes = {}
+        self._registered_routes = {}
+        self._bindings = ExecutorBindings()
 
         # Cached once at instantiation — store types are immutable after init.
         self._policy_store_is_async = asyncio.iscoroutinefunction(policy_store.get)
@@ -388,7 +432,9 @@ class PolicyEngine:
             skill_id, agent_id, owned, idempotency_key=idempotency_key
         )
 
-    async def _admit_owned(self, skill_id, agent_id, kwargs, *, idempotency_key):
+    async def _admit_owned(
+        self, skill_id, agent_id, kwargs, *, idempotency_key, binding=None
+    ):
         if not skill_id or not agent_id:
             raise LimenexConfigError("Skill and agent identifiers must not be empty.")
         key = uuid4().hex if idempotency_key is None else idempotency_key
@@ -406,7 +452,7 @@ class PolicyEngine:
         config = await _resolved(self._policy_store.get(skill_id))
         for _ in range(3):
             result = await self._atomic(
-                skill_id, agent_id, kwargs, config.policies, key
+                skill_id, agent_id, kwargs, config.policies, key, binding=binding
             )
             if result is not None:
                 return result
@@ -414,7 +460,9 @@ class PolicyEngine:
             "Admission state changed repeatedly; nothing dispatched."
         )
 
-    async def _atomic(self, skill, agent, kwargs, policies, key):
+    async def _atomic(
+        self, skill, agent, kwargs, policies, key, *, binding=None, resolution=None
+    ):
         store = self._state_store
         numeric = {}
         errors = {}
@@ -476,6 +524,23 @@ class PolicyEngine:
         inspect_checks = getattr(store, "inspect_ordered_checks", None) or getattr(
             store, "inspect_checks", None
         )
+        ids = ()
+        if resolution is not None or binding is not None:
+            ids = policy_occurrences(
+                skill, [(type(p).__name__, _policy_text(p)) for p in policies]
+            )
+        if resolution is not None:
+            pending, operation, approver, verified = resolution
+            exemptions = (
+                set(pending.approved_exemptions) | {pending.occurrence_id}
+                if operation == "approve"
+                else set()
+            )
+            exemptions.intersection_update(ids)
+
+            def inspect_checks(agent, checks):
+                return store._inspect_resolution(pending, checks)
+
         ordered = getattr(store, "reserve_ordered", None)
         direct = key is not None and ordered is None
         if direct and len(numeric) + len(errors) != len(policies):
@@ -513,25 +578,34 @@ class PolicyEngine:
                         raise LimenexConfigError(unsupported[i])
                     reached.extend(checks[i])
                     continue
+                failed = False
                 for candidate, passed in zip(checks[i], outcomes[i]):
                     if isinstance(passed, Exception):
                         raise passed
                     reached.append(candidate)
                     observed.append(passed)
                     if not passed:
-                        verdict = policy.breach_verdict
-                        break
-                else:
+                        failed = True
+                        if resolution is None or operation == "edit":
+                            break
+                if not failed:
                     if i in unsupported:
                         raise LimenexConfigError(unsupported[i])
                     continue
+                current = policy.breach_verdict
             else:
-                result = await self._evaluate_legacy(skill, agent, kwargs, [policy])
-                if result.verdict == "ALLOW":
+                current = (
+                    await self._evaluate_legacy(skill, agent, kwargs, [policy])
+                ).verdict
+                if current == "ALLOW":
                     continue
-                verdict = result.verdict
-            trigger = i
-            break
+            if resolution is None or operation == "edit":
+                verdict, trigger = current, i
+                break
+            if current == "ESCALATE" and ids[i] in exemptions:
+                continue
+            if _VERDICT_SEVERITY[current] > _VERDICT_SEVERITY[verdict]:
+                verdict, trigger = current, i
         targets = {}
         if verdict == "ALLOW" or (key is not None and verdict == "ESCALATE"):
             if errors:
@@ -585,8 +659,50 @@ class PolicyEngine:
                 )
             )
             return _result(skill, agent, decision, text)
+        if resolution is not None:
+            verified()
+            done = store._resolve_pending(
+                pending.id,
+                operation,
+                request=req,
+                expected=observed,
+                verdict=verdict,
+                trigger=trigger,
+                policy=_policy_text(policy),
+                occurrence_id=ids[trigger] if trigger is not None else None,
+                exemptions=exemptions,
+                approver=approver,
+                reason="Blocked by current policy" if verdict == "BLOCK" else None,
+            )
+            if done is None:
+                return None
+            rid = (
+                None
+                if verdict == "BLOCK"
+                else (done.replacement_rid or done.reservation_id)
+            )
+            return EvaluationResult(
+                verdict,
+                skill,
+                agent,
+                policy,
+                reservation_id=rid,
+                idempotency_key=key if rid else None,
+                pending_id=done.successor_id,
+                reservation_status={"ALLOW": "active", "ESCALATE": "pending"}.get(
+                    verdict
+                ),
+                resolution=self._resolution_fields(done, operation),
+            )
+        metadata = {}
+        if binding is not None and verdict == "ESCALATE":
+            metadata = dict(
+                binding_id=binding[0], selector=binding[1], occurrence_id=ids[trigger]
+            )
         committed = await _resolved(
-            ordered(req, tuple(observed), verdict, trigger, _policy_text(policy))
+            ordered(
+                req, tuple(observed), verdict, trigger, _policy_text(policy), **metadata
+            )
         )
         return None if committed is None else _result(skill, agent, *committed)
 
@@ -792,8 +908,184 @@ class PolicyEngine:
         finally:
             self._call_key.reset(token)
 
+    def _bind_route(self, fn, skill, agent_param, selector_param, select, invoke):
+        route = CallRoute(
+            skill, inspect.signature(fn), agent_param, selector_param, select, invoke
+        )
+        self._routes[fn] = route
+        return route
+
+    def register_binding(self, fn, binding_id, *, selector=None):
+        """Assert a stable, versioned executor identity for this route after restart."""
+        if (
+            not isinstance(binding_id, str)
+            or not binding_id.strip()
+            or binding_id.startswith("local:")
+        ):
+            raise LimenexConfigError(
+                "A durable binding requires a nonlocal, nonempty ID."
+            )
+        route = self._routes[fn]
+        if (route.selector_param is None) != (selector is None):
+            raise LimenexConfigError(
+                "Binding selector does not match the skill interface."
+            )
+        executor = route.select(selector)
+        self._bindings.register(route.skill, binding_id, selector, route, executor)
+        self._registered_routes[route.skill, binding_id, selector] = route
+        route.durable_ids[selector] = binding_id
+
+    def _capture_route(self, route, arguments, durable):
+        selector = route.selector(arguments)
+        executor = route.select(selector)
+        binding = None
+        if durable:
+            binding_id = route.durable_ids.get(selector)
+            if binding_id is None:
+                local_key = (selector, id(executor))
+                binding_id = route.local_ids.get(local_key)
+                if binding_id is None:
+                    binding_id = route.local_ids.setdefault(
+                        local_key, self._bindings.local_id()
+                    )
+            self._bindings.register(route.skill, binding_id, selector, route, executor)
+            self._registered_routes[route.skill, binding_id, selector] = route
+            binding = binding_id, selector
+        return lambda: route.invoke(executor, arguments), binding
+
+    @staticmethod
+    def _resolution_fields(done, operation):
+        return dict(
+            operation=operation,
+            status=done.status,
+            pending_id=done.id,
+            approver=done.approver,
+            reason=done.reason,
+            blocking_policy=done.blocking_policy,
+            successor_id=done.successor_id,
+            replacement_rid=done.replacement_rid,
+        )
+
+    def _audit(self, result, arguments, *, rejected=None, owned=True):
+        if self._audit_logger is None:
+            return
+        try:
+            if rejected is not None:
+                resolution = self._resolution_fields(rejected, "reject")
+                writer = getattr(self._audit_logger, "log_rejection", None)
+                if writer is not None:
+                    writer(deepcopy(rejected), resolution)
+                    return
+                result = EvaluationResult(
+                    "ESCALATE",
+                    rejected.skill_id,
+                    rejected.agent_id,
+                    _historical_policy(rejected.triggered_by),
+                    reservation_id=rejected.reservation_id,
+                    idempotency_key=rejected.idempotency_key,
+                    reservation_status="released",
+                    pending_id=rejected.id,
+                    resolution=resolution,
+                )
+            self._audit_logger.log(
+                deepcopy(result), deepcopy(arguments) if owned else arguments
+            )
+        except Exception:
+            traceback.print_exc()
+
+    def reject(self, id, *, approver=None, reason=None):
+        done = self._state_store._resolve_pending(
+            id, "reject", approver=approver, reason=reason
+        )
+        self._audit(None, done.kwargs, rejected=done)
+
+    async def areject(self, id, *, approver=None, reason=None):
+        await asyncio.to_thread(self.reject, id, approver=approver, reason=reason)
+
+    @staticmethod
+    def _run_resolution(method, *args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(method(*args, **kwargs))
+        raise LimenexAsyncError(
+            "Use the async resolution method inside a running event loop."
+        )
+
+    def approve(self, id, *, approver=None):
+        return self._run_resolution(self.aapprove, id, approver=approver)
+
+    def edit(self, id, new_kwargs, *, approver=None):
+        return self._run_resolution(self.aedit, id, new_kwargs, approver=approver)
+
+    async def aapprove(self, id, *, approver=None):
+        return await self._finish_pending(id, "approve", None, approver)
+
+    async def aedit(self, id, new_kwargs, *, approver=None):
+        return await self._finish_pending(id, "edit", new_kwargs, approver)
+
+    async def _finish_pending(self, pid, operation, edited, approver):
+        store = self._state_store
+        if operation == "edit":
+            # Own caller input even before the store invokes its configured clock.
+            edited = _decode_kwargs(_identity_bytes(edited).decode("ascii"))
+        pending = store.get_pending(pid)
+        if pending is None or pending.status != "pending":
+            if pending is not None and pending.status == "expired":
+                store.expire_pending()
+            raise ReservationTransitionError(f"Not a live pending request: {pid}")
+        key = (pending.skill_id, pending.binding_id, pending.selector)
+        route = self._registered_routes.get(key)
+        if route is None:
+            raise LimenexConfigError("Missing or mismatched executor binding.")
+        if operation == "edit":
+            owned = _edited_arguments(route.signature, edited)
+        else:
+            owned = pending.kwargs
+        if (
+            owned.get(route.agent_param) != pending.agent_id
+            or route.selector(owned) != pending.selector
+        ):
+            raise LimenexConfigError(
+                "A resolution cannot change the agent or executor selector."
+            )
+
+        def verified():
+            return self._bindings.verify(*key, route, route.select(pending.selector))
+
+        executor = verified()
+        attempt = pending.idempotency_key if operation == "approve" else uuid4().hex
+        for _ in range(3):
+            config = await _resolved(self._policy_store.get(pending.skill_id))
+            result = await self._atomic(
+                pending.skill_id,
+                pending.agent_id,
+                owned,
+                deepcopy(config.policies),
+                attempt,
+                resolution=(pending, operation, approver, verified),
+            )
+            if result is not None:
+                break
+        else:
+            raise LimenexConfigError(
+                "Resolution state changed repeatedly; nothing dispatched."
+            )
+        self._audit(result, owned)
+        if result.verdict == "ALLOW":
+            try:
+                await _resolved(route.invoke(executor, owned))
+            except ConfirmedNonExecution as exc:
+                store.release(result.reservation_id)
+                if isinstance(exc.__cause__, Exception):
+                    raise exc.__cause__ from None
+                raise
+            store.settle(result.reservation_id)
+            result.reservation_status = "settled"
+        return result
+
     async def _execute(
-        self, skill, agent, arguments, prepare, raising, *, registry=False
+        self, skill, agent, arguments, prepare, raising, *, registry=False, route=None
     ):
         store = self._state_store
         atomic = callable(getattr(store, "reserve_many", None))
@@ -815,7 +1107,13 @@ class PolicyEngine:
                     )
             if result is None:
                 # Resolve registry selectors before admission, but after historical replay.
-                invoke = prepare(arguments)
+                binding = None
+                if route is None:
+                    invoke = prepare(arguments)
+                else:
+                    invoke, binding = self._capture_route(
+                        route, arguments, hasattr(store, "_resolve_pending")
+                    )
                 if atomic:
                     if not all(
                         callable(getattr(store, m, None)) for m in ("settle", "release")
@@ -824,7 +1122,7 @@ class PolicyEngine:
                             "Atomic execution requires settle and release."
                         )
                     result = await self._admit_owned(
-                        skill, agent, arguments, idempotency_key=key
+                        skill, agent, arguments, idempotency_key=key, binding=binding
                     )
                 else:
                     if not self._legacy_warned:
@@ -839,10 +1137,7 @@ class PolicyEngine:
                         result = await self.evaluate(skill, agent, arguments)
                     finally:
                         self._legacy_dispatch_args.reset(token_args)
-            if self._audit_logger is not None:
-                self._audit_logger.log(
-                    deepcopy(result), deepcopy(arguments) if atomic else arguments
-                )
+            self._audit(result, arguments, owned=atomic)
             if result.verdict in raising:
                 if result.verdict == "BLOCK":
                     raise BlockedError(result)
@@ -932,16 +1227,13 @@ class PolicyEngine:
                         f"Missing agent_id_param={agent_id_param!r} in {skill_id!r}."
                     )
 
-                def prepare(owned):
-                    call = inspect.BoundArguments(sig, owned)
-                    return lambda: fn(*call.args, **call.kwargs)
-
                 return await self._execute(
                     skill_id,
                     bound.arguments[agent_id_param],
                     dict(bound.arguments),
-                    prepare,
+                    None,
                     raising,
+                    route=route,
                 )
 
             if asyncio.iscoroutinefunction(fn):
@@ -950,7 +1242,7 @@ class PolicyEngine:
                 async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
                     return await run(args, kwargs)
 
-                return async_wrapper
+                wrapper = async_wrapper
             else:
 
                 @functools.wraps(fn)
@@ -968,6 +1260,15 @@ class PolicyEngine:
 
                     return asyncio.run(run(args, kwargs))
 
-                return sync_wrapper
+                wrapper = sync_wrapper
+
+            def invoke(executor, owned):
+                call = inspect.BoundArguments(sig, owned)
+                return executor(*call.args, **call.kwargs)
+
+            route = self._bind_route(
+                wrapper, skill_id, agent_id_param, None, lambda _: fn, invoke
+            )
+            return wrapper
 
         return decorator

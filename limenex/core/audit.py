@@ -100,9 +100,27 @@ class LocalAuditLogger:
                 "verdict": result.verdict,
                 "triggered_by": self._serialise_policy(result.triggered_by),
             }
+            if result.resolution is not None:
+                entry["resolution"] = result.resolution
             with self._path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
         except Exception:
             traceback.print_exc(
                 file=sys.stderr
             )  # Audit failure must never propagate to the skill call
+
+    def log_rejection(self, pending, resolution):
+        """A human rejection is a resolution, not a new policy BLOCK."""
+        try:
+            entry = dict(
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                skill_id=pending.skill_id,
+                agent_id=pending.agent_id,
+                kwargs=pending.kwargs,
+                verdict="ESCALATE",
+                resolution=resolution,
+            )
+            with self._path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except Exception:
+            traceback.print_exc(file=sys.stderr)

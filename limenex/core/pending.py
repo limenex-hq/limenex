@@ -34,6 +34,14 @@ class PendingRecord:
     status: PendingStatus
     idempotency_key: str
     approved_exemptions: tuple[str, ...]
+    binding_id: str | None = None
+    selector: str | None = None
+    occurrence_id: str | None = None
+    approver: str | None = None
+    reason: str | None = None
+    blocking_policy: str | None = None
+    replacement_rid: str | None = None
+    successor_id: str | None = None
 
 
 def _decode_kwargs(encoded: str) -> dict[str, Any]:

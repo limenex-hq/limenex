@@ -120,22 +120,27 @@ def make_charge(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable
             agent_id=agent_id, provider=provider, amount=amount, currency=currency
         )
 
-        def prepare(owned):
-            provider = owned["provider"]
-            if provider not in registry:
-                raise UnregisteredExecutorError(CHARGE_SKILL_ID, provider)
-            executor = registry[provider]
-            return lambda: executor(amount=owned["amount"], currency=owned["currency"])
-
         return await engine._execute(
             CHARGE_SKILL_ID,
             agent_id,
             arguments,
-            prepare,
+            None,
             {"BLOCK", "ESCALATE"},
             registry=True,
+            route=route,
         )
 
+    def select(selector):
+        if selector not in registry:
+            raise UnregisteredExecutorError(CHARGE_SKILL_ID, selector)
+        return registry[selector]
+
+    def invoke(executor, owned):
+        return executor(amount=owned["amount"], currency=owned["currency"])
+
+    route = engine._bind_route(
+        charge, CHARGE_SKILL_ID, "agent_id", "provider", select, invoke
+    )
     return charge
 
 
@@ -213,20 +218,25 @@ def make_spend(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
         """
         arguments = dict(agent_id=agent_id, service=service, amount_usd=amount_usd)
 
-        def prepare(owned):
-            service = owned["service"]
-            if service not in registry:
-                raise UnregisteredExecutorError(SPEND_SKILL_ID, service)
-            executor = registry[service]
-            return lambda: executor(amount_usd=owned["amount_usd"])
-
         return await engine._execute(
             SPEND_SKILL_ID,
             agent_id,
             arguments,
-            prepare,
+            None,
             {"BLOCK", "ESCALATE"},
             registry=True,
+            route=route,
         )
 
+    def select(selector):
+        if selector not in registry:
+            raise UnregisteredExecutorError(SPEND_SKILL_ID, selector)
+        return registry[selector]
+
+    def invoke(executor, owned):
+        return executor(amount_usd=owned["amount_usd"])
+
+    route = engine._bind_route(
+        spend, SPEND_SKILL_ID, "agent_id", "service", select, invoke
+    )
     return spend
