@@ -4,6 +4,19 @@ Use `ReservationStateStore` or `AsyncReservationStateStore` in
 `limenex/core/policy.py` for atomic admission. The legacy `StateStore`
 and `AsyncStateStore` protocols support `get` and `record`, not atomic limits.
 
+## Inspecting pending escalations
+
+Use `store.get_pending(result.pending_id)` to inspect a SQLite escalation,
+or `store.list_pending(agent_id="alice")` to list outstanding requests.
+For a raised escalation, use `exc.result.pending_id`. Older holds created
+before the pending-record upgrade have no pending ID.
+
+Requests expire after 24 hours unless the triggering policy sets
+`escalation_ttl_seconds`. Reads report expiry without writing; call
+`store.expire_pending()` to persist it. Async equivalents are `aget_pending`,
+`alist_pending`, and `aexpire_pending`. Restrict access to the database:
+pending records contain the original call arguments.
+
 ## Calling a governed skill
 
 Use `await engine.evaluate(...)` to inspect a call. With SQLite it includes

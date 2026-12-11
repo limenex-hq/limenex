@@ -222,6 +222,13 @@ class LocalFilePolicyStore:
                     raise ValueError(
                         f"Invalid {name} at index {i} for skill '{skill_id}'."
                     )
+            if (
+                "escalation_ttl_seconds" in raw
+                and raw["escalation_ttl_seconds"] is None
+            ):
+                raise ValueError(
+                    f"Invalid escalation_ttl_seconds at index {i} for skill '{skill_id}'."
+                )
             if policy_type == "deterministic":
                 policies.append(self._deserialise_deterministic(skill_id, i, raw))
 
@@ -231,6 +238,7 @@ class LocalFilePolicyStore:
                         SemanticPolicy(
                             rule=raw["rule"],
                             verdict_ceiling=raw["verdict_ceiling"],
+                            escalation_ttl_seconds=raw.get("escalation_ttl_seconds"),
                         )
                     )
                 except (KeyError, TypeError, ValueError) as exc:
@@ -315,6 +323,7 @@ class LocalFilePolicyStore:
                     param=raw.get("param"),
                     breach_verdict=raw["breach_verdict"],
                     stateful=stateful,
+                    escalation_ttl_seconds=raw.get("escalation_ttl_seconds"),
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
@@ -341,6 +350,7 @@ class LocalFilePolicyStore:
                     param=raw.get("param"),
                     breach_verdict=raw["breach_verdict"],
                     stateful=stateful,
+                    escalation_ttl_seconds=raw.get("escalation_ttl_seconds"),
                     **{k: raw[k] for k in _WINDOW_FIELDS if k in raw},
                 )
             except (KeyError, TypeError, ValueError) as exc:

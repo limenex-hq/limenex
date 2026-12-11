@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
 
+from .pending import PENDING_STATUSES, PendingRecord, _decode_kwargs
 from .policy import (
     HoldTarget,
     IdempotencyConflictError,
@@ -26,7 +29,7 @@ from .policy import (
 __all__ = ["SQLiteStateStore"]
 
 _APPLICATION_ID = 0x4C4D4E58  # LMNX
-_VERSION = 4
+_VERSION = 5
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SECOND = 1_000_000
 
@@ -117,7 +120,38 @@ _PROVENANCE_DDL = (
     "REFERENCES reservations(id), source TEXT NOT NULL "
     "REFERENCES migration_provenance(source))",
 )
-_SCHEMA = _SCHEMA_V3 + _PROVENANCE_DDL
+_SCHEMA_V4 = _SCHEMA_V3 + _PROVENANCE_DDL
+_PENDING_DDL = (
+    """CREATE TABLE pending_requests (
+        id TEXT PRIMARY KEY NOT NULL,
+        rid TEXT NOT NULL REFERENCES reservations(id),
+        skill TEXT NOT NULL,
+        kwargs_json TEXT NOT NULL,
+        proposed_amount REAL,
+        totals_json TEXT NOT NULL,
+        trigger_policy TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        expires INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (
+            status IN ('pending','approved','rejected','expired','superseded')
+        ),
+        exemptions_json TEXT NOT NULL
+    )""",
+    "CREATE UNIQUE INDEX pending_live ON pending_requests(rid) WHERE status='pending'",
+    "CREATE INDEX pending_expiry ON pending_requests(status, expires)",
+    """CREATE TRIGGER pending_terminal
+       BEFORE UPDATE OF status ON pending_requests
+       WHEN OLD.status != 'pending' OR NEW.status = 'pending'
+       BEGIN SELECT RAISE(ABORT, 'Invalid pending status transition'); END""",
+)
+_SCHEMA = _SCHEMA_V4 + _PENDING_DDL
+
+_PENDING_SELECT = """
+    SELECT p.*, r.agent, r.idem_key,
+           CASE WHEN p.status='pending' AND p.expires<=?
+                THEN 'expired' ELSE p.status END AS effective_status
+    FROM pending_requests p JOIN reservations r ON r.id=p.rid
+"""
 
 
 def _units(amount: float) -> int:
@@ -163,6 +197,18 @@ def _duration(value: int) -> int:
 
 class _UnavailableHistory(ValueError):
     """The store cannot establish a total for this particular check."""
+
+
+def _snapshot_amount(units: int) -> int | float | str:
+    """Keep ledger endpoints exact, including sums not representable as binary64."""
+    value = Fraction(units, _UNIT_DENOMINATOR)
+    if value.denominator == 1:
+        return value.numerator
+    try:
+        rounded = float(value)
+    except OverflowError:
+        return str(value)
+    return rounded if rounded == value else str(value)
 
 
 def _identity(request: ReservationRequest) -> bytes:
@@ -276,13 +322,13 @@ class SQLiteStateStore:
         if app_id != _APPLICATION_ID:
             raise sqlite3.DatabaseError("Not a recognized Limenex state database.")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (2, 3, _VERSION) or (not upgrade and version != _VERSION):
+        if version not in (2, 3, 4, _VERSION) or (not upgrade and version != _VERSION):
             raise sqlite3.DatabaseError(
                 f"Unsupported Limenex schema version {version}."
             )
 
         # Compare our own versioned DDL, including constraints and indexes.
-        schema = {2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA}[version]
+        schema = {2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4, 5: _SCHEMA}[version]
         expected = {" ".join(s.split()) for s in schema}
         actual = {
             " ".join(row[0].split())
@@ -303,6 +349,9 @@ class SQLiteStateStore:
             db.execute(
                 "INSERT INTO migration_provenance SELECT source, 'unresolved' FROM migrations"
             )
+        if version < 5:
+            for statement in _PENDING_DDL:
+                db.execute(statement)
             db.execute(f"PRAGMA user_version={_VERSION}")
 
     @contextmanager
@@ -345,10 +394,12 @@ class SQLiteStateStore:
         )
 
     @classmethod
-    def _expire(cls, db: sqlite3.Connection, now: int) -> int:
+    def _expire(
+        cls, db: sqlite3.Connection, now: int, *, pending_only: bool = False
+    ) -> int:
+        scope = "status='pending'" if pending_only else "status IN ('active','pending')"
         due = db.execute(
-            "SELECT id, status FROM reservations "
-            "WHERE status IN ('active','pending') AND expires<=?",
+            f"SELECT id, status FROM reservations WHERE {scope} AND expires<=?",
             (now,),
         ).fetchall()
         for row in due:
@@ -356,6 +407,12 @@ class SQLiteStateStore:
             if status == "unknown":
                 db.execute(
                     "INSERT INTO unknown_outcomes VALUES (?,?)", (row["id"], now)
+                )
+            else:
+                db.execute(
+                    "UPDATE pending_requests SET status='expired' "
+                    "WHERE rid=? AND status='pending'",
+                    (row["id"],),
                 )
             cls._events(db, row["id"], status, now)
             db.execute(
@@ -439,16 +496,28 @@ class SQLiteStateStore:
         ).fetchone()[0]
 
     def _passes(
-        self, db: sqlite3.Connection, agent: str, check: ReservationCheck, now: int
+        self,
+        db: sqlite3.Connection,
+        agent: str,
+        check: ReservationCheck,
+        now: int,
+        *,
+        observations=None,
     ) -> bool:
         lower = self._lower(db, check.dimension, now, check.window_seconds)
         if check.metric == "call_count":
-            return (
-                self._count_calls(db, agent, check.dimension, lower, now) + 1
-                <= check.threshold
-            )
+            count = self._count_calls(db, agent, check.dimension, lower, now)
+            if observations is not None:
+                observations.append(
+                    {
+                        "dimension": check.dimension,
+                        "window_seconds": check.window_seconds,
+                        "metric": "call_count",
+                        "count": count,
+                    }
+                )
+            return count + 1 <= check.threshold
         base = self._settled_units(db, agent, check.dimension, now, lower)
-        base += _units(check.comparison_delta)
         sql = (
             "SELECT exact_units(MIN(t.amount,0.0)), exact_units(MAX(t.amount,0.0)) "
             "FROM reservations r JOIN targets t ON r.id=t.rid "
@@ -464,6 +533,19 @@ class SQLiteStateStore:
             ).fetchone()
         lo = base + int(neg or "0", 16)
         hi = base + int(pos or "0", 16)
+        if observations is not None:
+            observations.append(
+                {
+                    "dimension": check.dimension,
+                    "window_seconds": check.window_seconds,
+                    "metric": "amount",
+                    "lower": _snapshot_amount(lo),
+                    "upper": _snapshot_amount(hi),
+                }
+            )
+        delta = _units(check.comparison_delta)
+        lo += delta
+        hi += delta
         threshold = _units(check.threshold)
         match check.operator:
             case "lt":
@@ -522,8 +604,16 @@ class SQLiteStateStore:
             _datetime(r["expires"]),
             r["status"],
         )
+        pending_id = None
+        if replayed and r["verdict"] == "ESCALATE":
+            row = db.execute(
+                "SELECT id FROM pending_requests WHERE rid=? ORDER BY rowid DESC LIMIT 1",
+                (rid,),
+            ).fetchone()
+            if row is not None:
+                pending_id = row[0]
         return ReservationDecision(
-            r["verdict"], reservation, r["trigger_idx"], replayed
+            r["verdict"], reservation, r["trigger_idx"], replayed, pending_id
         )
 
     def lookup_call(
@@ -617,11 +707,16 @@ class SQLiteStateStore:
                 ):
                     raise IdempotencyConflictError(request.idempotency_key)
                 return self._decision(db, prior["id"], replayed=True), prior["policy"]
-            if any(
-                self._passes(db, request.agent_id, c, now) != passed
-                for c, passed in zip(request.checks, expected)
-            ):
-                return None
+            observations = [] if verdict == "ESCALATE" else None
+            for check, expected_pass in zip(request.checks, expected):
+                if observations is None:
+                    passed = self._passes(db, request.agent_id, check, now)
+                else:
+                    passed = self._passes(
+                        db, request.agent_id, check, now, observations=observations
+                    )
+                if passed != expected_pass:
+                    return None
             decision = self._insert_decision(
                 db, request, now, _identity(request), verdict, trigger
             )
@@ -630,6 +725,23 @@ class SQLiteStateStore:
                     "INSERT INTO admission_triggers VALUES (?,?)",
                     (decision.reservation.id, policy),
                 )
+            if verdict == "ESCALATE":
+                if policy is None or decision.reservation is None:
+                    raise ValueError(
+                        "An escalation requires a triggering policy and hold."
+                    )
+                pending_id = self._create_pending(
+                    db,
+                    rid=decision.reservation.id,
+                    skill_id=request.skill_id,
+                    argument_identity=request.argument_identity,
+                    proposed_amount=(
+                        request.targets[0].amount if len(request.targets) == 1 else None
+                    ),
+                    totals_before=observations,
+                    triggered_by=policy,
+                )
+                decision = replace(decision, pending_id=pending_id)
             return decision, policy
 
     def _insert_decision(self, db, request, now, identity, verdict, trigger):
@@ -685,6 +797,12 @@ class SQLiteStateStore:
                 if row[0] not in allowed:
                     error = f"Cannot mark {rid} {target} from {row[0]}."
                 else:
+                    if row[0] == "pending":
+                        db.execute(
+                            "UPDATE pending_requests SET status='rejected' "
+                            "WHERE rid=? AND status='pending'",
+                            (rid,),
+                        )
                     self._events(db, rid, target, now)
                     db.execute(
                         "UPDATE reservations SET status=? WHERE id=?", (target, rid)
@@ -692,6 +810,112 @@ class SQLiteStateStore:
         # Expiry discovered above is durable even when this operation is rejected.
         if error is not None:
             raise ReservationTransitionError(error)
+
+    @staticmethod
+    def _create_pending(
+        db,
+        *,
+        rid,
+        skill_id,
+        argument_identity,
+        proposed_amount,
+        totals_before,
+        triggered_by,
+        approved_exemptions=(),
+    ) -> str:
+        """Insert a request using the admission transaction and its snapshot."""
+        hold = db.execute(
+            "SELECT created, expires FROM reservations WHERE id=? AND status='pending'",
+            (rid,),
+        ).fetchone()
+        if hold is None:
+            raise ReservationTransitionError(f"No pending reservation: {rid}")
+        pid = uuid4().hex
+        db.execute(
+            "INSERT INTO pending_requests "
+            "(id,rid,skill,kwargs_json,proposed_amount,totals_json,trigger_policy,"
+            "created,expires,status,exemptions_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,'pending',?)",
+            (
+                pid,
+                rid,
+                skill_id,
+                argument_identity.decode("ascii"),
+                proposed_amount,
+                json.dumps(totals_before, sort_keys=True, allow_nan=False),
+                triggered_by,
+                hold["created"],
+                hold["expires"],
+                json.dumps(sorted(set(approved_exemptions))),
+            ),
+        )
+        return pid
+
+    @staticmethod
+    def _pending_record(db, row) -> PendingRecord:
+        targets = dict(
+            (item[0], item[1])
+            for item in db.execute(
+                "SELECT dimension, amount FROM targets WHERE rid=? ORDER BY ordinal",
+                (row["rid"],),
+            )
+        )
+        return PendingRecord(
+            id=row["id"],
+            reservation_id=row["rid"],
+            skill_id=row["skill"],
+            agent_id=row["agent"],
+            kwargs=_decode_kwargs(row["kwargs_json"]),
+            proposed_amount=row["proposed_amount"],
+            targets=targets,
+            totals_before=json.loads(row["totals_json"]),
+            triggered_by=row["trigger_policy"],
+            created_at=_datetime(row["created"]),
+            expires_at=_datetime(row["expires"]),
+            status=row["effective_status"],
+            idempotency_key=row["idem_key"],
+            approved_exemptions=tuple(json.loads(row["exemptions_json"])),
+        )
+
+    def get_pending(self, id: str) -> PendingRecord | None:
+        with self._transaction(write=False) as db:
+            row = db.execute(
+                _PENDING_SELECT + " WHERE p.id=?", (self._now(), id)
+            ).fetchone()
+            return None if row is None else self._pending_record(db, row)
+
+    def list_pending(self, agent_id=None, status="pending") -> list[PendingRecord]:
+        if status not in PENDING_STATUSES:
+            raise ValueError(f"Unknown pending status: {status!r}")
+        with self._transaction(write=False) as db:
+            sql = "SELECT * FROM (" + _PENDING_SELECT + ") WHERE effective_status=?"
+            args = [self._now(), status]
+            if agent_id is not None:
+                sql += " AND agent=?"
+                args.append(agent_id)
+            rows = db.execute(sql + " ORDER BY created, id", args)
+            return [self._pending_record(db, row) for row in rows]
+
+    def expire_pending(self, now: datetime | None = None) -> int:
+        with self._transaction(write=True) as db:
+            at = self._now() if now is None else _micros(now)
+            count = db.execute(
+                "SELECT COUNT(*) FROM pending_requests WHERE status='pending' AND expires<=?",
+                (at,),
+            ).fetchone()[0]
+            self._expire(db, at, pending_only=True)
+            return count
+
+    async def aget_pending(self, id: str) -> PendingRecord | None:
+        return await asyncio.to_thread(self.get_pending, id)
+
+    async def alist_pending(
+        self, agent_id: str | None = None, status: str = "pending"
+    ) -> list[PendingRecord]:
+        return await asyncio.to_thread(self.list_pending, agent_id, status)
+
+    async def aexpire_pending(self, now: datetime | None = None) -> int:
+        return await asyncio.to_thread(self.expire_pending, now)
 
     def settle(self, reservation_id: str) -> None:
         self._transition(reservation_id, "settled")

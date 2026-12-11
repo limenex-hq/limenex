@@ -648,6 +648,7 @@ def test_upgrade_preserves_prior_tables_and_rolls_back_failed_ddl(
     store = SQLiteStateStore(path)
     hold = store.reserve(_spend("pending", pending=True)).reservation
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE pending_requests")
         db.execute("DROP TABLE imported_reservations")
         db.execute("DROP TABLE migration_provenance")
         db.execute("DROP TABLE admission_triggers")
@@ -689,6 +690,7 @@ def _legacy_import(path, source, raw):
     source.write_bytes(raw)
     migrate_json_to_sqlite(source, path)
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE pending_requests")
         db.execute("DROP TABLE imported_reservations")
         db.execute("DROP TABLE migration_provenance")
         db.execute("PRAGMA user_version=3")
@@ -760,6 +762,7 @@ def test_recovery_collision_and_backup_selection(tmp_path):
     with sqlite3.connect(path) as db:
         expected = db.execute("SELECT rid FROM imported_reservations").fetchall()
         assert len(expected) == 1 and expected[0] != (rid,)
+        db.execute("DROP TABLE pending_requests")
         db.execute("DROP TABLE imported_reservations")
         db.execute("DROP TABLE migration_provenance")
         db.execute("PRAGMA user_version=3")

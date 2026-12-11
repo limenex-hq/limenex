@@ -173,6 +173,7 @@ class EvaluationResult:
     reservation_status: str | None = None
     replayed: bool = False
     may_dispatch: bool = False
+    pending_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.verdict != "ALLOW" and self.triggered_by is None:
@@ -257,6 +258,7 @@ def _result(skill, agent, decision, text):
         reservation_status=hold.status if hold else None,
         replayed=decision.replayed,
         may_dispatch=decision.may_dispatch,
+        pending_id=getattr(decision, "pending_id", None),
     )
 
 
@@ -558,6 +560,11 @@ class PolicyEngine:
             _identity_bytes(kwargs),
             tuple(HoldTarget(d, a) for d, a in targets.items()),
             tuple(reached),
+            pending_ttl_seconds=(
+                policy.escalation_ttl_seconds
+                if policy is not None and policy.escalation_ttl_seconds is not None
+                else 86400
+            ),
             execution_ttl_seconds=min(
                 (
                     policies[i].reservation_ttl_seconds

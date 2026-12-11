@@ -20,6 +20,7 @@ def test_migration_provenance_through_governance(tmp_path):
     migrate_json_to_sqlite(source, path)
     with sqlite3.connect(path) as db:
         stamp = db.execute("SELECT imported_at FROM migrations").fetchone()[0]
+        db.execute("DROP TABLE pending_requests")
         db.execute("DROP TABLE imported_reservations")
         db.execute("DROP TABLE migration_provenance")
         db.execute("PRAGMA user_version=3")

@@ -141,6 +141,15 @@ _WINDOW_FIELDS = (
 _MAX_POLICY_SECONDS = 2_147_483_647
 
 
+def _validate_escalation_ttl(seconds: int | None) -> None:
+    if seconds is not None and (
+        type(seconds) is not int or not 1 <= seconds <= _MAX_POLICY_SECONDS
+    ):
+        raise ValueError(
+            f"escalation_ttl_seconds must be an integer from 1 to {_MAX_POLICY_SECONDS}."
+        )
+
+
 def _duration_seconds(value: str, field: str) -> int:
     if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*[smhd]", value):
         raise ValueError(
@@ -281,8 +290,10 @@ class DeterministicPolicy:
     velocity_count: int | None = None
     velocity_window: str | None = None
     reservation_ttl_seconds: int | None = None
+    escalation_ttl_seconds: int | None = None
 
     def __post_init__(self) -> None:
+        _validate_escalation_ttl(self.escalation_ttl_seconds)
         for name in _WINDOW_FIELDS:
             value = getattr(self, name)
             if value is None:
@@ -435,8 +446,10 @@ class SemanticPolicy:
 
     rule: str
     verdict_ceiling: BreachVerdict = "ESCALATE"
+    escalation_ttl_seconds: int | None = None
 
     def __post_init__(self) -> None:
+        _validate_escalation_ttl(self.escalation_ttl_seconds)
         self.rule = self.rule.strip()
         if not self.rule:
             raise ValueError("SemanticPolicy.rule must not be empty.")
@@ -672,6 +685,7 @@ class ReservationDecision:
     reservation: Reservation | None
     triggered_check_index: int | None = None
     replayed: bool = False
+    pending_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.verdict not in ("ALLOW", "BLOCK", "ESCALATE"):
