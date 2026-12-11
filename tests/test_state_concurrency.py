@@ -169,6 +169,7 @@ def _snapshot(path):
 
 
 @pytest.mark.parametrize("windowed", [False, True], ids=["lifetime", "rolling-count"])
+@pytest.mark.slow
 def test_concurrent_engine_admits_exact_capacity(tmp_path, windowed):
     path = tmp_path / "state.db"
     if windowed:
@@ -307,6 +308,7 @@ def _observed_worker(path, mode, pipe):
 
 
 @pytest.mark.parametrize("crash", [False, True], ids=["block", "crash"])
+@pytest.mark.slow
 def test_count_refusal_never_publishes_partial_decision(tmp_path, crash):
     path = tmp_path / "state.db"
     store = _open(path)
@@ -340,6 +342,7 @@ def test_count_refusal_never_publishes_partial_decision(tmp_path, crash):
 
 
 @pytest.mark.parametrize("crash", [False, True], ids=["commit", "crash"])
+@pytest.mark.slow
 def test_partial_target_write_is_invisible_to_another_process(tmp_path, crash):
     path = tmp_path / "state.db"
     _open(path)
@@ -382,6 +385,7 @@ def _fail_after_checkpoint(pipe):
     raise RuntimeError("deliberate post-checkpoint failure")
 
 
+@pytest.mark.slow
 def test_worker_exception_is_not_a_requested_crash():
     with _workers() as (_, start):
         process, pipe = start(_fail_after_checkpoint)

@@ -39,19 +39,9 @@ def linked(tmp_path):
     clock = [START]
     store = SQLiteStateStore(path, clock=lambda: clock[0])
     req = request()
-    with store._transaction(write=True) as db:
-        decision = store._admit(db, req, store._now())
-        hold = decision.reservation
-        pid = store._create_pending(
-            db,
-            rid=hold.id,
-            skill_id=req.skill_id,
-            argument_identity=req.argument_identity,
-            proposed_amount=10,
-            totals_before=[],
-            triggered_by="spend-limit",
-        )
-    return path, clock, store, hold, pid
+    decision, _ = store.reserve_ordered(req, (False,), "ESCALATE", 0, "spend-limit")
+    assert decision.reservation is not None and decision.pending_id is not None
+    return path, clock, store, decision.reservation, decision.pending_id
 
 
 def statuses(path):

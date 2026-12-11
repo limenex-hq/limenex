@@ -667,18 +667,20 @@ class SQLiteStateStore:
             return self._decision(db, row["id"], replayed=True), row["policy"]
 
     def reserve(self, request: ReservationRequest) -> ReservationDecision:
+        """Reserve one target; use governed admission for fresh escalations."""
         if len(request.targets) != 1:
             raise ValueError("reserve requires exactly one target")
         return self.reserve_many(request)
 
     def reserve_many(self, request: ReservationRequest) -> ReservationDecision:
+        """Reserve numeric targets; use governed admission for fresh escalations."""
         with self._transaction(write=True) as db:
             return self._admit(db, request, self._now())
 
     def reserve_with_policy_history(
         self, request: ReservationRequest, policies: tuple[str, ...]
     ) -> tuple[ReservationDecision, str | None]:
-        """Admit numeric checks and retain the original triggering policy."""
+        """Retain the triggering policy; use governed admission for fresh escalations."""
         if len(policies) != len(request.checks):
             raise ValueError("Each check requires a policy description.")
         with self._transaction(write=True) as db:
@@ -718,6 +720,11 @@ class SQLiteStateStore:
             if not self._passes(db, request.agent_id, check, now):
                 verdict, trigger = check.breach_verdict, index
                 break
+        if verdict == "ESCALATE":
+            raise ValueError(
+                "Fresh ESCALATE requires governed admission; use "
+                "PolicyEngine.evaluate_and_reserve() to create a pending request."
+            )
         return self._insert_decision(db, request, now, identity, verdict, trigger)
 
     def reserve_ordered(

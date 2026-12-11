@@ -347,6 +347,20 @@ def test_execution_expiry_unbinds_capacity_not_the_original_key(store, clock):
     assert reservation(store.reserve(b_req)) == reservation(b)
 
 
+def _fresh_pending_case(store, req):
+    if not isinstance(store, SQLiteStateStore):
+        return req, store.reserve_many(req)
+    req = replace(req, argument_identity=b'{"amount":10}')
+    observations = store.inspect_checks(req.agent_id, req.checks)
+    index = observations.index(False)
+    check = req.checks[index]
+    decision, _ = store.reserve_ordered(
+        req, observations, check.breach_verdict, index, check.dimension
+    )
+    assert decision.pending_id is not None
+    return req, decision
+
+
 def test_pending_expiry_frees_all_targets_without_settlement(store, clock):
     req = pair("P")
     req = replace(
@@ -355,7 +369,7 @@ def test_pending_expiry_frees_all_targets_without_settlement(store, clock):
         + req.checks[1:],
         pending_ttl_seconds=11,
     )
-    pending = store.reserve_many(req)
+    req, pending = _fresh_pending_case(store, req)
     p = reservation(pending)
     assert pending.verdict == "ESCALATE" and not pending.may_dispatch
     assert p.status == "pending"
@@ -387,7 +401,11 @@ def test_first_breach_controls_the_whole_batch(store, first):
     block = replace(req.checks[0], threshold=0)
     escalate = replace(req.checks[1], threshold=0, breach_verdict="ESCALATE")
     checks = (block, escalate) if first == "BLOCK" else (escalate, block)
-    result = store.reserve_many(replace(req, checks=checks))
+    candidate = replace(req, checks=checks)
+    if first == "ESCALATE":
+        candidate, result = _fresh_pending_case(store, candidate)
+    else:
+        result = store.reserve_many(candidate)
     assert result.verdict == first and result.triggered_check_index == 0
     assert not result.replayed and not result.may_dispatch
     assert store.get("agent", "spend") == store.get("agent", "calls") == 0
@@ -404,7 +422,7 @@ def test_first_breach_controls_the_whole_batch(store, first):
                 req, idempotency_key="probe", targets=(target,), checks=(check,)
             )
             assert store.reserve(probe).verdict == "BLOCK"
-        assert reservation(store.reserve_many(replace(req, checks=checks))).id == p.id
+        assert reservation(store.reserve_many(candidate)).id == p.id
 
 
 def test_later_block_leaves_earlier_target_free(store):

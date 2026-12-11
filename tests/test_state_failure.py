@@ -149,6 +149,7 @@ def _assert_unknown_evidence(path, rid):
         ).fetchall() == [("reservation",), ("unknown",)]
 
 
+@pytest.mark.slow
 def test_dispatched_crash_preserves_hold_then_replays_unknown(tmp_path):
     path = tmp_path / "state.db"
     marker = tmp_path / "dispatches.txt"

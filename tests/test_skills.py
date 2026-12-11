@@ -1034,6 +1034,71 @@ def test_filesystem_confirmed_nonexecution_releases(tmp_path, factory, skill):
     assert store.get("agent", "calls") == 0
 
 
+@pytest.mark.parametrize("phase", ["open", "write"])
+def test_write_permission_error_capacity_depends_on_failure_point(
+    tmp_path, monkeypatch, phase
+):
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    target = tmp_path / "target.txt"
+    target.write_text("original", encoding="utf-8")
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    store = SQLiteStateStore(tmp_path / "state.db", clock=lambda: now)
+    cap = DeterministicPolicy("calls", "lt", 1, breach_verdict="BLOCK")
+    engine = PolicyEngine(
+        InMemoryPolicyStore({"filesystem.write": PolicyConfig([cap])}), store
+    )
+    write = make_write(engine)
+    original_open = Path.open
+    denied = PermissionError("target denied")
+
+    class FailingWriter:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            self.stream.close()
+
+        def write(self, content):
+            raise denied
+
+    def target_open(path, *args, **kwargs):
+        if path != target or not args or args[0] != "w":
+            return original_open(path, *args, **kwargs)
+        if phase == "open":
+            raise denied
+        return FailingWriter(original_open(path, *args, **kwargs))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", target_open)
+        with (
+            engine.idempotency_key("attempt"),
+            pytest.raises(PermissionError) as caught,
+        ):
+            write("agent", str(target), "replacement")
+    assert caught.value is denied
+    assert store.get("agent", "calls") == 0
+
+    with engine.idempotency_key("probe"):
+        if phase == "open":
+            assert target.read_text(encoding="utf-8") == "original"
+            write("agent", str(target), "probe")
+            assert target.read_text(encoding="utf-8") == "probe"
+            assert store.get("agent", "calls") == 1
+        else:
+            # Opening the existing file already truncated it before write failed.
+            assert target.read_bytes() == b""
+            with pytest.raises(BlockedError):
+                write("agent", str(target), "probe")
+            assert target.read_bytes() == b""
+
+
 def test_dispatched_timeout_holds_until_unknown(tmp_path):
     import asyncio
     from datetime import datetime, timedelta, timezone

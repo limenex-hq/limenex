@@ -169,7 +169,12 @@ def make_write(engine: PolicyEngine) -> Callable:
         """
         try:
             stream = Path(filepath).open("w", encoding="utf-8")
-        except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
+        except (
+            FileNotFoundError,
+            NotADirectoryError,
+            IsADirectoryError,
+            PermissionError,
+        ) as exc:
             raise ConfirmedNonExecution() from exc
         with stream:
             stream.write(content)

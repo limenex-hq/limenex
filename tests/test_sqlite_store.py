@@ -56,6 +56,76 @@ def _spend(key: str, *, pending: bool = False) -> ReservationRequest:
     )
 
 
+def _ordered_pending(store, request, policy="threshold"):
+    observed = store.inspect_checks(request.agent_id, request.checks)
+    index = observed.index(False)
+    verdict = request.checks[index].breach_verdict
+    decision, recorded = store.reserve_ordered(
+        request, observed, verdict, index, policy
+    )
+    assert recorded == policy and decision.pending_id is not None
+    assert not decision.replayed
+    return decision
+
+
+def _numeric_admit(store, method, request):
+    if method == "reserve_with_policy_history":
+        policies = tuple(f"policy-{i}" for i in range(len(request.checks)))
+        return store.reserve_with_policy_history(request, policies)[0]
+    return getattr(store, method)(request)
+
+
+@pytest.mark.parametrize(
+    "method", ["reserve", "reserve_many", "reserve_with_policy_history"]
+)
+def test_numeric_admission_rejects_only_fresh_escalation(tmp_path, method):
+    path = tmp_path / "state.db"
+    store = SQLiteStateStore(path, clock=Clock())
+    req = _spend("restricted", pending=True)
+    with pytest.raises(ValueError, match=r"ESCALATE.*evaluate_and_reserve"):
+        _numeric_admit(store, method, req)
+    with sqlite3.connect(path) as db:
+        for table in (
+            "reservations",
+            "targets",
+            "events",
+            "pending_requests",
+            "admission_triggers",
+        ):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+
+    escalate = req.checks[0]
+    block = replace(escalate, breach_verdict="BLOCK")
+    blocked = _numeric_admit(store, method, replace(req, checks=(block, escalate)))
+    assert blocked.verdict == "BLOCK" and blocked.triggered_check_index == 0
+    assert blocked.reservation is None
+    allowed = _numeric_admit(
+        store, method, replace(req, checks=(replace(escalate, threshold=10),))
+    )
+    assert allowed.verdict == "ALLOW" and allowed.may_dispatch
+
+
+@pytest.mark.parametrize(
+    "method", ["reserve", "reserve_many", "reserve_with_policy_history"]
+)
+def test_numeric_replay_of_ordered_escalation(tmp_path, method):
+    path = tmp_path / "state.db"
+    clock = Clock()
+    req = _spend("historical", pending=True)
+    first = _ordered_pending(SQLiteStateStore(path, clock=clock), req)
+    replay = _numeric_admit(SQLiteStateStore(path, clock=clock), method, req)
+    assert replay.verdict == "ESCALATE" and replay.replayed and not replay.may_dispatch
+    assert replay.reservation.id == first.reservation.id
+    assert replay.pending_id == first.pending_id
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT id FROM reservations").fetchall() == [
+            (first.reservation.id,)
+        ]
+        assert db.execute("SELECT id FROM pending_requests").fetchall() == [
+            (first.pending_id,)
+        ]
+
+
 @pytest.mark.parametrize("kind", ["empty", "garbage", "foreign", "unsupported"])
 def test_open_rejects_invalid_existing_db_without_modifying_it(tmp_path, kind):
     path = tmp_path / "state.db"
@@ -112,7 +182,8 @@ def test_rejected_late_settlement_commits_expiry_before_replay(
     path = tmp_path / "state.db"
     clock = Clock()
     req = _spend("original", pending=pending)
-    first = SQLiteStateStore(path, clock=clock).reserve(req)
+    store = SQLiteStateStore(path, clock=clock)
+    first = _ordered_pending(store, req) if pending else store.reserve(req)
     assert first.reservation is not None
     rid = first.reservation.id
     clock.now = first.reservation.expires_at
@@ -131,6 +202,10 @@ def test_rejected_late_settlement_commits_expiry_before_replay(
         assert db.execute(
             "SELECT kind FROM events WHERE rid=? ORDER BY seq", (rid,)
         ).fetchall() == [("reservation",), (expected_status,)]
+        if pending:
+            assert db.execute(
+                "SELECT status FROM pending_requests WHERE rid=?", (rid,)
+            ).fetchone() == ("expired",)
     finally:
         db.close()
 
@@ -240,6 +315,7 @@ def _spend_for_race(key: str) -> ReservationRequest:
 
 
 @pytest.mark.parametrize("preexisting", [False, True], ids=["first-open", "existing"])
+@pytest.mark.slow
 def test_two_processes_admit_exactly_one_shared_hold(tmp_path, preexisting):
     path = tmp_path / "state.db"
     if preexisting:
@@ -592,7 +668,8 @@ def test_inspection_excludes_due_holds_without_expiring_them(tmp_path, pending):
             ),
         ),
     )
-    hold = store.reserve(request).reservation
+    decision = _ordered_pending(store, request) if pending else store.reserve(request)
+    hold = decision.reservation
     assert store.inspect_checks("agent", (check,)) == (False,)
     clock.now = hold.expires_at
     assert store.inspect_checks("agent", (check,)) == (True,)
@@ -600,6 +677,10 @@ def test_inspection_excludes_due_holds_without_expiring_them(tmp_path, pending):
         assert db.execute(
             "SELECT status FROM reservations WHERE id=?", (hold.id,)
         ).fetchone() == (hold.status,)
+        if pending:
+            assert db.execute(
+                "SELECT status FROM pending_requests WHERE rid=?", (hold.id,)
+            ).fetchone() == ("pending",)
         assert db.execute(
             "SELECT kind FROM events WHERE rid=?", (hold.id,)
         ).fetchall() == [("reservation",)]
@@ -627,7 +708,7 @@ def test_lookup_retains_original_policy(tmp_path):
     path = tmp_path / "state.db"
     req = _spend("historical", pending=True)
     store = SQLiteStateStore(path)
-    original, _ = store.reserve_with_policy_history(req, ('{"threshold":0}',))
+    original = _ordered_pending(store, req, '{"threshold":0}')
     reopened = SQLiteStateStore(path)
     replay, policy = reopened.lookup_call(
         req.idempotency_key, req.skill_id, req.agent_id, req.argument_identity
@@ -646,7 +727,7 @@ def test_upgrade_preserves_prior_tables_and_rolls_back_failed_ddl(
     source.write_text('{"spend":{"agent":40}}', encoding="utf-8")
     migrate_json_to_sqlite(source, path)
     store = SQLiteStateStore(path)
-    hold = store.reserve(_spend("pending", pending=True)).reservation
+    hold = _ordered_pending(store, _spend("pending", pending=True)).reservation
     with sqlite3.connect(path) as db:
         db.execute("DROP TABLE pending_requests")
         db.execute("DROP TABLE imported_reservations")
