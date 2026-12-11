@@ -1212,3 +1212,178 @@ def test_evaluation_result_disallows_record_targets_on_non_allow() -> None:
             triggered_by=policy,
             _record_targets=[("4h_spend", 10.0)],
         )
+
+
+def test_atomic_inspection_precision_and_retry(tmp_path):
+    import asyncio
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    async def exercise():
+        store = SQLiteStateStore(tmp_path / "state.db")
+        policy = DeterministicPolicy("usage", "lte", 50, "amount", "BLOCK")
+        config = PolicyConfig([policy])
+        engine = PolicyEngine(InMemoryPolicyStore({"skill": config}), store)
+        store.record("agent", "usage", 40)
+        held = await engine.evaluate_and_reserve("skill", "agent", {"amount": 10})
+        assert held.may_dispatch
+        assert (
+            await engine.evaluate("skill", "agent", {"amount": 1})
+        ).verdict == "BLOCK"
+        store.release(held.reservation_id)
+        assert (
+            await engine.evaluate("skill", "agent", {"amount": 1})
+        ).verdict == "ALLOW"
+        policy.value = 2**54
+        with pytest.raises(LimenexConfigError, match="exactly representable"):
+            await engine.evaluate_and_reserve(
+                "skill", "agent", {"amount": 2**53 + 1}, idempotency_key="job"
+            )
+        exact = await engine.evaluate_and_reserve(
+            "skill", "agent", {"amount": 2**53}, idempotency_key="job"
+        )
+        store.settle(exact.reservation_id)
+        assert store.get("agent", "usage") == 2**53 + 40
+
+    asyncio.run(exercise())
+
+
+def test_mixed_admission_preserves_order_and_historical_trigger(tmp_path):
+    import asyncio
+
+    from limenex.core.policy import IdempotencyConflictError
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    async def exercise():
+        path = tmp_path / "state.db"
+        cap = DeterministicPolicy("usage", "lte", 0, "amount", "BLOCK")
+        rule = SemanticPolicy("human approval")
+        policies = InMemoryPolicyStore({"skill": PolicyConfig([cap, rule])})
+        calls = []
+
+        def evaluator(*args):
+            calls.append(args)
+            return "ESCALATE"
+
+        engine = PolicyEngine(policies, SQLiteStateStore(path), llm_evaluator=evaluator)
+        args = {"amount": 1}
+        blocked = await engine.evaluate_and_reserve("skill", "agent", args)
+        assert (
+            blocked.verdict == "BLOCK" and not calls and blocked.reservation_id is None
+        )
+        policies.configs["skill"] = PolicyConfig([rule, cap])
+        first = await engine.evaluate_and_reserve(
+            "skill", "agent", args, idempotency_key="request"
+        )
+        assert (
+            first.verdict == "ESCALATE"
+            and first.reservation_status == "pending"
+            and len(calls) == 1
+        )
+        policies.configs["skill"] = PolicyConfig([cap, rule])
+        reopened = PolicyEngine(policies, SQLiteStateStore(path))
+        replay = await reopened.evaluate_and_reserve(
+            "skill", "agent", args, idempotency_key="request"
+        )
+        assert replay.replayed and not replay.may_dispatch
+        assert (
+            replay.reservation_id == first.reservation_id
+            and replay.triggered_by == rule
+        )
+        with pytest.raises(IdempotencyConflictError):
+            await reopened.evaluate_and_reserve(
+                "skill", "agent", {"amount": 2}, idempotency_key="request"
+            )
+
+    asyncio.run(exercise())
+
+
+def test_mixed_admission_rechecks_prefix_after_evaluator(tmp_path):
+    import asyncio
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    async def exercise():
+        store = SQLiteStateStore(tmp_path / "state.db")
+        calls = []
+
+        async def evaluator(*args):
+            calls.append(args)
+            store.record("agent", "usage", 1)
+            return "ALLOW"
+
+        cap = DeterministicPolicy("usage", "lte", 1, "amount", "BLOCK")
+        config = PolicyConfig([cap, SemanticPolicy("check intent")])
+        engine = PolicyEngine(
+            InMemoryPolicyStore({"skill": config}), store, llm_evaluator=evaluator
+        )
+        result = await engine.evaluate_and_reserve("skill", "agent", {"amount": 1})
+        assert result.verdict == "BLOCK" and result.triggered_by == cap
+        assert result.reservation_id is None and len(calls) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("async_store", [False, True])
+def test_original_atomic_store_never_falls_back_to_record(tmp_path, async_store):
+    import asyncio
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    backing = SQLiteStateStore(tmp_path / "state.db")
+
+    class NumericOnly:
+        reserve_many = staticmethod(backing.reserve_many)
+        get = staticmethod(backing.get)
+
+        def record(self, *args):
+            pytest.fail("atomic store downgraded to record")
+
+    class AsyncNumericOnly(NumericOnly):
+        async def reserve_many(self, request):
+            return backing.reserve_many(request)
+
+        async def get(self, *args):
+            return backing.get(*args)
+
+    async def exercise():
+        cap = DeterministicPolicy("usage", "lte", 10, "amount", "BLOCK")
+        policies = InMemoryPolicyStore({"skill": PolicyConfig([cap])})
+        engine = PolicyEngine(
+            policies, AsyncNumericOnly() if async_store else NumericOnly()
+        )
+        args = {"amount": 2}
+        allowed = await engine.evaluate_and_reserve("skill", "agent", args)
+        assert allowed.may_dispatch
+        with pytest.raises(LimenexConfigError, match="hold-aware inspection"):
+            await engine.evaluate("skill", "agent", args)
+        policies.configs["skill"] = PolicyConfig([cap, SemanticPolicy("review")])
+        with pytest.raises(LimenexConfigError, match="mixed-policy"):
+            await engine.evaluate_and_reserve("skill", "agent", args)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("async_adapter", [False, True])
+def test_numeric_adapter_does_not_probe_before_later_invalid_input(async_adapter):
+    import asyncio
+
+    class NumericOnly(SpyStateStore):
+        def reserve_many(self, request):
+            pytest.fail("must not reserve a prefix")
+
+    class AsyncNumericOnly(AsyncSpyStateStore):
+        async def reserve_many(self, request):
+            pytest.fail("must not reserve a prefix")
+
+    config = PolicyConfig(
+        [
+            DeterministicPolicy("first", "lt", 0, breach_verdict="BLOCK"),
+            DeterministicPolicy("second", "lt", 10, "missing", "BLOCK"),
+        ]
+    )
+    store = AsyncNumericOnly() if async_adapter else NumericOnly()
+    engine = PolicyEngine(InMemoryPolicyStore({"skill": config}), store)
+    with pytest.raises(LimenexConfigError, match="lacks ordered inspection"):
+        asyncio.run(engine.evaluate_and_reserve("skill", "agent", {}))
+    assert store.get_calls == [] and store.record_calls == []

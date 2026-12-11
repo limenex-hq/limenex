@@ -5,8 +5,10 @@ policy.py — Core policy definitions for Limenex.
 from __future__ import annotations
 
 import math
+import re
 import warnings
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import Callable, Literal, Protocol, get_args, runtime_checkable
 
@@ -19,6 +21,16 @@ __all__ = [
     "PolicyConfig",
     "StateStore",
     "AsyncStateStore",
+    "HoldTarget",
+    "ReservationCheck",
+    "ReservationRequest",
+    "Reservation",
+    "ReservationStatus",
+    "ReservationDecision",
+    "IdempotencyConflictError",
+    "ReservationTransitionError",
+    "ReservationStateStore",
+    "AsyncReservationStateStore",
     "PolicyStore",
     "AsyncPolicyStore",
     "UnregisteredSkillError",
@@ -116,6 +128,37 @@ class UnregisteredSkillError(Exception):
 # ---------------------------------------------------------------------------
 # DeterministicPolicy
 # ---------------------------------------------------------------------------
+
+
+_WINDOW_FIELDS = (
+    "window",
+    "velocity_count",
+    "velocity_window",
+    "reservation_ttl_seconds",
+)
+
+
+_MAX_POLICY_SECONDS = 2_147_483_647
+
+
+def _validate_escalation_ttl(seconds: int | None) -> None:
+    if seconds is not None and (
+        type(seconds) is not int or not 1 <= seconds <= _MAX_POLICY_SECONDS
+    ):
+        raise ValueError(
+            f"escalation_ttl_seconds must be an integer from 1 to {_MAX_POLICY_SECONDS}."
+        )
+
+
+def _duration_seconds(value: str, field: str) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*[smhd]", value):
+        raise ValueError(
+            f"{field} requires a positive duration with suffix s, m, h, or d."
+        )
+    scale = {"s": 1, "m": 60, "h": 3600, "d": 86400}[value[-1]]
+    if len(value[:-1]) > 10 or int(value[:-1]) > _MAX_POLICY_SECONDS // scale:
+        raise ValueError(f"{field} cannot exceed {_MAX_POLICY_SECONDS} seconds.")
+    return int(value[:-1]) * scale
 
 
 @dataclass
@@ -243,8 +286,29 @@ class DeterministicPolicy:
     breach_verdict: BreachVerdict = "ESCALATE"
     stateful: bool = True
     values: frozenset[str] | None = None
+    window: str | None = None
+    velocity_count: int | None = None
+    velocity_window: str | None = None
+    reservation_ttl_seconds: int | None = None
+    escalation_ttl_seconds: int | None = None
 
     def __post_init__(self) -> None:
+        _validate_escalation_ttl(self.escalation_ttl_seconds)
+        for name in _WINDOW_FIELDS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not self.stateful or self.operator in _SET_OPERATOR_FNS:
+                raise ValueError(f"{name} requires a stateful numeric policy.")
+            if name in ("window", "velocity_window"):
+                _duration_seconds(value, name)
+            elif type(value) is not int or value <= 0:
+                raise ValueError(f"{name} requires a positive integer.")
+            elif name == "reservation_ttl_seconds" and value > _MAX_POLICY_SECONDS:
+                raise ValueError(f"{name} cannot exceed {_MAX_POLICY_SECONDS} seconds.")
+        if self.velocity_window is not None and self.velocity_count is None:
+            raise ValueError("velocity_window requires velocity_count.")
+
         # --- dimension ---
         self.dimension = self.dimension.strip()
         if not self.dimension:
@@ -382,8 +446,10 @@ class SemanticPolicy:
 
     rule: str
     verdict_ceiling: BreachVerdict = "ESCALATE"
+    escalation_ttl_seconds: int | None = None
 
     def __post_init__(self) -> None:
+        _validate_escalation_ttl(self.escalation_ttl_seconds)
         self.rule = self.rule.strip()
         if not self.rule:
             raise ValueError("SemanticPolicy.rule must not be empty.")
@@ -461,7 +527,10 @@ class StateStore(Protocol):
         ...
 
     def record(self, agent_id: str, dimension: str, value: float) -> None:
-        """Persist a completed action value against a dimension."""
+        """Persist a completed action value against a dimension.
+
+        A separate get() followed by record() is not atomic admission.
+        """
         ...
 
 
@@ -478,8 +547,220 @@ class AsyncStateStore(Protocol):
         ...
 
     async def record(self, agent_id: str, dimension: str, value: float) -> None:
-        """Persist a completed action value against a dimension."""
+        """Persist a completed action value against a dimension.
+
+        A separate get() followed by record() is not atomic admission.
+        """
         ...
+
+
+# ---------------------------------------------------------------------------
+# Reservations
+# ---------------------------------------------------------------------------
+
+
+ReservationStatus = Literal[
+    "active", "pending", "settled", "released", "expired", "unknown"
+]
+
+
+class IdempotencyConflictError(ValueError):
+    """A bound key was reused for a different call."""
+
+
+class ReservationTransitionError(ValueError):
+    """The reservation does not exist or cannot make the requested transition."""
+
+
+def _as_ledger_amount(value: float) -> float:
+    """Return a finite binary64 ledger amount without rounding an integer input."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Ledger amounts must be finite numbers.")
+    try:
+        amount = float(value)
+    except OverflowError as exc:
+        raise ValueError("Ledger amount is outside the finite binary64 range.") from exc
+    if not math.isfinite(amount):
+        raise ValueError("Ledger amounts must be finite.")
+    if isinstance(value, int) and int(amount) != value:
+        raise ValueError(
+            "Integer ledger amount is not exactly representable as binary64."
+        )
+    return amount
+
+
+@dataclass(frozen=True)
+class HoldTarget:
+    """Signed ledger increment; live holds may settle or release independently."""
+
+    dimension: str
+    amount: float
+
+
+@dataclass(frozen=True)
+class ReservationCheck:
+    """A numeric admission condition, in the caller's policy order."""
+
+    dimension: str
+    operator: Literal["lt", "lte", "gt", "gte", "eq", "neq"]
+    threshold: float
+    comparison_delta: float
+    breach_verdict: BreachVerdict
+    window_seconds: int | None = None
+    metric: Literal["amount", "call_count"] = "amount"
+
+
+@dataclass(frozen=True)
+class ReservationRequest:
+    """One call and its complete set of checks and distinct hold targets."""
+
+    idempotency_key: str
+    skill_id: str
+    agent_id: str
+    argument_identity: bytes
+    targets: tuple[HoldTarget, ...]
+    checks: tuple[ReservationCheck, ...]
+    execution_ttl_seconds: int = 300
+    pending_ttl_seconds: int = 86400
+
+    def __post_init__(self) -> None:
+        if not self.idempotency_key or not self.skill_id or not self.agent_id:
+            raise ValueError("idempotency_key, skill_id, and agent_id are required.")
+        if not isinstance(self.argument_identity, bytes):
+            raise TypeError("argument_identity must be bytes.")
+        if not isinstance(self.targets, tuple) or not isinstance(self.checks, tuple):
+            raise TypeError("targets and checks must be tuples.")
+
+        for ttl in (self.execution_ttl_seconds, self.pending_ttl_seconds):
+            if type(ttl) is not int or ttl <= 0:
+                raise ValueError("Reservation TTLs must be positive integer seconds.")
+
+        dimensions: set[str] = set()
+        for target in self.targets:
+            if not target.dimension or target.dimension in dimensions:
+                raise ValueError(
+                    "Hold targets must have distinct, non-empty dimensions."
+                )
+            _as_ledger_amount(target.amount)
+            dimensions.add(target.dimension)
+
+        for check in self.checks:
+            if check.metric not in ("amount", "call_count"):
+                raise ValueError("Unknown admission metric.")
+            if check.metric == "call_count" and (
+                check.window_seconds is None
+                or check.operator != "lte"
+                or check.comparison_delta != 1
+                or type(check.threshold) is not int
+                or check.threshold <= 0
+            ):
+                raise ValueError("Invalid projected call-count check.")
+            if check.dimension not in dimensions:
+                raise ValueError("Each check must refer to a hold target.")
+            if check.operator not in _NUMERIC_OPERATOR_FNS:
+                raise ValueError("Reservation checks require a numeric operator.")
+            if check.breach_verdict not in _VALID_BREACH_VERDICTS:
+                raise ValueError("breach_verdict must be BLOCK or ESCALATE.")
+            if not math.isfinite(check.threshold) or not math.isfinite(
+                check.comparison_delta
+            ):
+                raise ValueError("Thresholds and comparison deltas must be finite.")
+            window = check.window_seconds
+            if window is not None and (type(window) is not int or window <= 0):
+                raise ValueError("window_seconds must be positive integer seconds.")
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """Snapshot of one call's holds. Timestamps are timezone-aware UTC."""
+
+    id: str
+    idempotency_key: str
+    agent_id: str
+    targets: tuple[HoldTarget, ...]
+    created_at: datetime
+    expires_at: datetime
+    status: ReservationStatus
+
+
+@dataclass(frozen=True)
+class ReservationDecision:
+    """Original admission verdict plus the reservation's current state."""
+
+    verdict: Verdict
+    reservation: Reservation | None
+    triggered_check_index: int | None = None
+    replayed: bool = False
+    pending_id: str | None = None
+    audit_evidence: dict | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.verdict not in ("ALLOW", "BLOCK", "ESCALATE"):
+            raise ValueError("Invalid reservation verdict.")
+        if (self.verdict == "ALLOW") != (self.triggered_check_index is None):
+            raise ValueError("Only a breach identifies a triggering check.")
+        if self.triggered_check_index is not None and self.triggered_check_index < 0:
+            raise ValueError("triggered_check_index must be non-negative.")
+        if self.verdict == "BLOCK":
+            if self.reservation is not None or self.replayed:
+                raise ValueError("BLOCK neither creates nor replays a reservation.")
+        elif self.reservation is None:
+            raise ValueError("ALLOW and ESCALATE require a reservation.")
+        elif not self.replayed:
+            expected = "active" if self.verdict == "ALLOW" else "pending"
+            if self.reservation.status != expected:
+                raise ValueError(f"A fresh {self.verdict} requires status {expected}.")
+
+    @property
+    def may_dispatch(self) -> bool:
+        """Only a newly admitted execution may dispatch."""
+        return self.verdict == "ALLOW" and not self.replayed
+
+
+@runtime_checkable
+class ReservationStateStore(StateStore, Protocol):
+    """Atomic store contract. Legacy get/record stores need not implement it."""
+
+    def get(
+        self, agent_id: str, dimension: str, window_seconds: int | None = None
+    ) -> float:
+        """Return settled totals only; None selects the lifetime total."""
+        ...
+
+    def reserve(self, request: ReservationRequest) -> ReservationDecision:
+        """Single-target admission; reject requests with other target counts."""
+        ...
+
+    def reserve_many(self, request: ReservationRequest) -> ReservationDecision:
+        """Resolve the key or admit the complete call in one atomic decision."""
+        ...
+
+    def settle(self, reservation_id: str) -> None:
+        """Settle once on confirmed success, using admission time for usage windows."""
+        ...
+
+    def release(self, reservation_id: str) -> None:
+        """Release all holds once after confirmed non-execution."""
+        ...
+
+
+@runtime_checkable
+class AsyncReservationStateStore(AsyncStateStore, Protocol):
+    """Coroutine counterpart to ReservationStateStore, with identical semantics."""
+
+    async def get(
+        self, agent_id: str, dimension: str, window_seconds: int | None = None
+    ) -> float: ...
+
+    async def reserve(self, request: ReservationRequest) -> ReservationDecision: ...
+
+    async def reserve_many(
+        self, request: ReservationRequest
+    ) -> ReservationDecision: ...
+
+    async def settle(self, reservation_id: str) -> None: ...
+
+    async def release(self, reservation_id: str) -> None: ...
 
 
 # ---------------------------------------------------------------------------

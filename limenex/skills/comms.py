@@ -29,7 +29,6 @@ Policy guidance:
 
 from __future__ import annotations
 
-import asyncio
 from typing import Callable
 
 from limenex.core.engine import PolicyEngine
@@ -46,6 +45,11 @@ SEND_SKILL_ID: str = "comms.send"
 
 def make_send(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
     """Return a governed send skill bound to engine.
+
+    If the executor can prove the action did not take effect, raise
+    ConfirmedNonExecution (limenex.core.engine) from the original error
+    to release the SQLite hold. An ambiguous failure, including a timeout
+    after dispatch, leaves the hold until expiry.
 
     Call once at application startup. The returned callable is safe to reuse
     across concurrent async tasks — no shared mutable state.
@@ -64,10 +68,6 @@ def make_send(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
         An async callable with signature:
         send(agent_id, channel, recipient, text) -> ReturnT
     """
-
-    @engine.governed(SEND_SKILL_ID, agent_id_param="agent_id")
-    async def _governed(agent_id: str, channel: str, recipient: str, text: str) -> None:
-        pass
 
     async def send(
         agent_id: str,
@@ -114,9 +114,7 @@ def make_send(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
                 param=None to govern how often send is called
                 (e.g. daily outbound message count).
 
-        Governance timing: state is recorded after governance passes but before
-        the executor runs. Executor failure does not roll back recorded state —
-        governance tracks authorisation, not execution outcome.
+        Usage settles only after the selected executor succeeds.
 
         Args:
             agent_id:   The agent initiating this send. Used by the engine
@@ -143,14 +141,29 @@ def make_send(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
             BlockedError:              Policy verdict is BLOCK. Executor was not called.
             EscalationRequired:        Policy verdict is ESCALATE. Executor was not called.
         """
-        if channel not in registry:
-            raise UnregisteredExecutorError(SEND_SKILL_ID, channel)
-        executor = registry[channel]
-        await _governed(
+        arguments = dict(
             agent_id=agent_id, channel=channel, recipient=recipient, text=text
         )
-        if asyncio.iscoroutinefunction(executor):
-            return await executor(recipient=recipient, text=text)
-        return executor(recipient=recipient, text=text)
 
+        return await engine._execute(
+            SEND_SKILL_ID,
+            agent_id,
+            arguments,
+            None,
+            {"BLOCK", "ESCALATE"},
+            registry=True,
+            route=route,
+        )
+
+    def select(selector):
+        if selector not in registry:
+            raise UnregisteredExecutorError(SEND_SKILL_ID, selector)
+        return registry[selector]
+
+    def invoke(executor, owned):
+        return executor(recipient=owned["recipient"], text=owned["text"])
+
+    route = engine._bind_route(
+        send, SEND_SKILL_ID, "agent_id", "channel", select, invoke
+    )
     return send

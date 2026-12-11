@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "limenex"
-version = "0.1.1"
+version = "0.2.0"
 description = "Agentic AI execution governance layer"
 readme = "README.md"
 authors = [
@@ -29,6 +29,7 @@ classifiers = [
 target-version = ["py310", "py311", "py312"]
 
 [tool.pytest.ini_options]
+markers = ["slow: multiprocessing concurrency and crash tests"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]

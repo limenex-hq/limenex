@@ -4,6 +4,7 @@ policy_store.py — Local file-backed implementation of PolicyStore.
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import yaml
 
 from .policy import (
     _SET_OPERATOR_FNS,
+    _WINDOW_FIELDS,
     DeterministicPolicy,
     PolicyConfig,
     SemanticPolicy,
@@ -94,11 +96,17 @@ class LocalFilePolicyStore:
             raise ValueError(
                 f"Policy store path '{self._path}' is a directory, not a file."
             )
+        self._loaded_digests: dict[Path, str] = {}
         self._configs: dict[str, PolicyConfig] = self._load()
 
     # ------------------------------------------------------------------
     # PolicyStore protocol
     # ------------------------------------------------------------------
+
+    @property
+    def audit_versions(self) -> tuple[str, str | None]:
+        primary, *parents = self._loaded_digests.values()
+        return primary, parents[0] if parents else None
 
     def get(self, skill_id: str) -> PolicyConfig:
         """Return the PolicyConfig for skill_id.
@@ -147,8 +155,9 @@ class LocalFilePolicyStore:
 
     def _read_yaml(self, path: Path) -> dict[str, Any]:
         """Read and parse a YAML file. Returns an empty dict for empty files."""
-        text = path.read_text(encoding="utf-8")
-        data = yaml.safe_load(text)
+        raw = path.read_bytes()
+        data = yaml.safe_load(raw.decode("utf-8"))
+        self._loaded_digests[path] = sha256(raw).hexdigest()
         if data is None:
             return {}
         if not isinstance(data, dict):
@@ -211,6 +220,23 @@ class LocalFilePolicyStore:
 
             policy_type = raw.get("type")
 
+            for name in _WINDOW_FIELDS:
+                if name in raw and (
+                    policy_type == "semantic"
+                    or raw.get("stateful") is False
+                    or raw.get("operator") in _SET_OPERATOR_FNS
+                    or raw[name] is None
+                ):
+                    raise ValueError(
+                        f"Invalid {name} at index {i} for skill '{skill_id}'."
+                    )
+            if (
+                "escalation_ttl_seconds" in raw
+                and raw["escalation_ttl_seconds"] is None
+            ):
+                raise ValueError(
+                    f"Invalid escalation_ttl_seconds at index {i} for skill '{skill_id}'."
+                )
             if policy_type == "deterministic":
                 policies.append(self._deserialise_deterministic(skill_id, i, raw))
 
@@ -220,6 +246,7 @@ class LocalFilePolicyStore:
                         SemanticPolicy(
                             rule=raw["rule"],
                             verdict_ceiling=raw["verdict_ceiling"],
+                            escalation_ttl_seconds=raw.get("escalation_ttl_seconds"),
                         )
                     )
                 except (KeyError, TypeError, ValueError) as exc:
@@ -304,6 +331,7 @@ class LocalFilePolicyStore:
                     param=raw.get("param"),
                     breach_verdict=raw["breach_verdict"],
                     stateful=stateful,
+                    escalation_ttl_seconds=raw.get("escalation_ttl_seconds"),
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
@@ -330,6 +358,8 @@ class LocalFilePolicyStore:
                     param=raw.get("param"),
                     breach_verdict=raw["breach_verdict"],
                     stateful=stateful,
+                    escalation_ttl_seconds=raw.get("escalation_ttl_seconds"),
+                    **{k: raw[k] for k in _WINDOW_FIELDS if k in raw},
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(

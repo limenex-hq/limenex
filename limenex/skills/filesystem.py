@@ -29,7 +29,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from limenex.core.engine import PolicyEngine
+from limenex.core.engine import ConfirmedNonExecution, PolicyEngine
 
 __all__ = [
     "DELETE_SKILL_ID",
@@ -47,6 +47,9 @@ MOVE_SKILL_ID: str = "filesystem.move"
 
 def make_delete(engine: PolicyEngine) -> Callable:
     """Return a governed delete skill bound to engine.
+
+    A failed preflight path lookup confirms no deletion. An error from
+    rmdir or unlink is not classified as confirmed non-execution.
 
     Call once at application startup. The returned callable is sync and safe
     to reuse across calls.
@@ -99,6 +102,10 @@ def make_delete(engine: PolicyEngine) -> Callable:
             PermissionError:     OS denies deletion.
         """
         path = Path(filepath)
+        try:
+            path.lstat()
+        except OSError as exc:
+            raise ConfirmedNonExecution() from exc
         if path.is_dir():
             path.rmdir()
         else:
@@ -109,6 +116,9 @@ def make_delete(engine: PolicyEngine) -> Callable:
 
 def make_write(engine: PolicyEngine) -> Callable:
     """Return a governed write skill bound to engine.
+
+    A known pre-write open failure signals ConfirmedNonExecution and
+    releases the SQLite hold. A later write error can have partial effects.
 
     Call once at application startup. The returned callable is sync and safe
     to reuse across calls.
@@ -163,13 +173,26 @@ def make_write(engine: PolicyEngine) -> Callable:
             FileNotFoundError:   Parent directory does not exist.
             PermissionError:     OS denies writing.
         """
-        Path(filepath).write_text(content, encoding="utf-8")
+        try:
+            stream = Path(filepath).open("w", encoding="utf-8")
+        except (
+            FileNotFoundError,
+            NotADirectoryError,
+            IsADirectoryError,
+            PermissionError,
+        ) as exc:
+            raise ConfirmedNonExecution() from exc
+        with stream:
+            stream.write(content)
 
     return write
 
 
 def make_move(engine: PolicyEngine) -> Callable:
     """Return a governed move skill bound to engine.
+
+    A failed source lookup confirms no move. An error from shutil.move
+    can have partial effects and leaves the SQLite hold until expiry.
 
     Call once at application startup. The returned callable is sync and safe
     to reuse across calls.
@@ -217,6 +240,10 @@ def make_move(engine: PolicyEngine) -> Callable:
             FileNotFoundError:   Source path does not exist.
             PermissionError:     OS denies the move.
         """
+        try:
+            Path(src).lstat()
+        except OSError as exc:
+            raise ConfirmedNonExecution() from exc
         shutil.move(src, dst)
 
     return move
