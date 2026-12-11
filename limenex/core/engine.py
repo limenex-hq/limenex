@@ -40,6 +40,7 @@ from .policy import (
     _as_ledger_amount,
     _duration_seconds,
 )
+from .sqlite_store import SQLiteStateStore
 
 __all__ = [
     "AuditLogger",
@@ -56,6 +57,8 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
+
+_SQLITE_SETTLE = SQLiteStateStore.settle
 
 _VERDICT_SEVERITY: dict[str, int] = {"ALLOW": 0, "ESCALATE": 1, "BLOCK": 2}
 
@@ -179,6 +182,11 @@ class EvaluationResult:
     may_dispatch: bool = False
     pending_id: str | None = None
     resolution: dict[str, Any] | None = None
+    _audit_attempt_key: str | None = field(default=None, repr=False, compare=False)
+    _audit_evidence: dict | None = field(default=None, repr=False, compare=False)
+    _audit_checks: tuple = field(default=(), repr=False, compare=False)
+    _audit_policy_id: str | None = field(default=None, repr=False, compare=False)
+    _audit_versions: tuple = field(default=(None, None), repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.verdict != "ALLOW" and self.triggered_by is None:
@@ -341,6 +349,9 @@ class PolicyEngine:
         self._state_store = state_store
         self._llm_evaluator = llm_evaluator
         self._audit_logger = audit_logger
+        self._capture_audit = (
+            getattr(type(audit_logger), "capture_evidence", False) is True
+        )
         self._call_key = ContextVar("limenex_call_key", default=None)
         self._legacy_dispatch_args = ContextVar(
             "limenex_legacy_dispatch_args", default=None
@@ -525,7 +536,11 @@ class PolicyEngine:
             store, "inspect_checks", None
         )
         ids = ()
-        if resolution is not None or binding is not None:
+        if (
+            resolution is not None
+            or binding is not None
+            or (self._capture_audit and key is not None)
+        ):
             ids = policy_occurrences(
                 skill, [(type(p).__name__, _policy_text(p)) for p in policies]
             )
@@ -648,6 +663,7 @@ class PolicyEngine:
                 default=300,
             ),
         )
+        audit_options = self._audit_store_options()
         if direct:
             decision = await _resolved(store.reserve_many(req))
             index = decision.triggered_check_index
@@ -658,7 +674,14 @@ class PolicyEngine:
                     policies[[i for i, group in checks.items() for _ in group][index]]
                 )
             )
-            return _result(skill, agent, decision, text)
+            result = _result(skill, agent, decision, text)
+            if not decision.replayed:
+                result._audit_attempt_key = key
+                if ids and index is not None:
+                    result._audit_policy_id = ids[
+                        [i for i, group in checks.items() for _ in group][index]
+                    ]
+            return result
         if resolution is not None:
             verified()
             done = store._resolve_pending(
@@ -673,6 +696,7 @@ class PolicyEngine:
                 exemptions=exemptions,
                 approver=approver,
                 reason="Blocked by current policy" if verdict == "BLOCK" else None,
+                **audit_options,
             )
             if done is None:
                 return None
@@ -688,23 +712,38 @@ class PolicyEngine:
                 policy,
                 reservation_id=rid,
                 idempotency_key=key if rid else None,
+                _audit_attempt_key=key,
                 pending_id=done.successor_id,
                 reservation_status={"ALLOW": "active", "ESCALATE": "pending"}.get(
                     verdict
                 ),
                 resolution=self._resolution_fields(done, operation),
+                _audit_evidence=getattr(done, "audit_evidence", None),
+                _audit_checks=req.checks,
+                _audit_policy_id=ids[trigger] if trigger is not None else None,
             )
         metadata = {}
         if binding is not None and verdict == "ESCALATE":
             metadata = dict(
                 binding_id=binding[0], selector=binding[1], occurrence_id=ids[trigger]
             )
+        metadata.update(audit_options)
         committed = await _resolved(
             ordered(
                 req, tuple(observed), verdict, trigger, _policy_text(policy), **metadata
             )
         )
-        return None if committed is None else _result(skill, agent, *committed)
+        if committed is None:
+            return None
+        result = _result(skill, agent, *committed)
+        if not result.replayed:
+            result._audit_attempt_key = key
+            result._audit_evidence = getattr(committed[0], "audit_evidence", None)
+            result._audit_checks = req.checks if audit_options else ()
+            result._audit_policy_id = (
+                ids[trigger] if ids and trigger is not None else None
+            )
+        return result
 
     async def _evaluate_legacy(
         self, skill_id, agent_id, kwargs, policies, *, executing=False
@@ -964,6 +1003,7 @@ class PolicyEngine:
             blocking_policy=done.blocking_policy,
             successor_id=done.successor_id,
             replacement_rid=done.replacement_rid,
+            original_reservation_id=done.reservation_id,
         )
 
     def _audit(self, result, arguments, *, rejected=None, owned=True):
@@ -987,6 +1027,10 @@ class PolicyEngine:
                     pending_id=rejected.id,
                     resolution=resolution,
                 )
+            if self._capture_audit and not result.replayed:
+                result._audit_versions = getattr(
+                    self._policy_store, "audit_versions", (None, None)
+                )
             self._audit_logger.log(
                 deepcopy(result), deepcopy(arguments) if owned else arguments
             )
@@ -995,7 +1039,11 @@ class PolicyEngine:
 
     def reject(self, id, *, approver=None, reason=None):
         done = self._state_store._resolve_pending(
-            id, "reject", approver=approver, reason=reason
+            id,
+            "reject",
+            approver=approver,
+            reason=reason,
+            **self._audit_store_options(),
         )
         self._audit(None, done.kwargs, rejected=done)
 
@@ -1073,6 +1121,7 @@ class PolicyEngine:
             )
         self._audit(result, owned)
         if result.verdict == "ALLOW":
+            audit_arguments = self._settlement_arguments(owned)
             try:
                 await _resolved(route.invoke(executor, owned))
             except ConfirmedNonExecution as exc:
@@ -1080,9 +1129,46 @@ class PolicyEngine:
                 if isinstance(exc.__cause__, Exception):
                     raise exc.__cause__ from None
                 raise
-            store.settle(result.reservation_id)
+            await self._settle_execution(result, audit_arguments)
             result.reservation_status = "settled"
         return result
+
+    def _audit_store_options(self):
+        store = self._state_store
+        if not self._capture_audit or type(store) is not SQLiteStateStore:
+            return {}
+        # Do not bypass an instance-level replacement of the public transition.
+        if getattr(store.settle, "__func__", None) is not _SQLITE_SETTLE:
+            return {}
+        return {"audit": True}
+
+    def _settlement_arguments(self, arguments):
+        if self._capture_audit:
+            try:
+                return deepcopy(arguments)
+            except Exception:
+                # Missing audit evidence must not prevent an authorized dispatch.
+                traceback.print_exc()
+        return None
+
+    async def _settle_execution(self, result, arguments):
+        store = self._state_store
+        capture = self._capture_audit
+        if self._audit_store_options():
+            evidence = await _resolved(
+                store._settle_with_evidence(result.reservation_id, result._audit_checks)
+            )
+        else:
+            await _resolved(store.settle(result.reservation_id))
+            evidence = None
+        if capture:
+            try:
+                settled = deepcopy(result)
+                settled.reservation_status = "settled"
+                settled._audit_evidence = evidence
+                self._audit_logger.log_settlement(settled, arguments)
+            except Exception:
+                traceback.print_exc()
 
     async def _execute(
         self, skill, agent, arguments, prepare, raising, *, registry=False, route=None
@@ -1144,6 +1230,7 @@ class PolicyEngine:
                 raise EscalationRequired(result)
             if result.verdict != "ALLOW" or (atomic and not result.may_dispatch):
                 return result
+            audit_arguments = self._settlement_arguments(arguments) if atomic else None
             try:
                 value = await _resolved(invoke())
             except ConfirmedNonExecution as exc:
@@ -1159,7 +1246,7 @@ class PolicyEngine:
                 raise
             if atomic:
                 try:
-                    await _resolved(store.settle(result.reservation_id))
+                    await self._settle_execution(result, audit_arguments)
                 except Exception as error:
                     raise RuntimeError(
                         f"Could not settle reservation {result.reservation_id}"

@@ -4,6 +4,7 @@ policy_store.py — Local file-backed implementation of PolicyStore.
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -95,11 +96,17 @@ class LocalFilePolicyStore:
             raise ValueError(
                 f"Policy store path '{self._path}' is a directory, not a file."
             )
+        self._loaded_digests: dict[Path, str] = {}
         self._configs: dict[str, PolicyConfig] = self._load()
 
     # ------------------------------------------------------------------
     # PolicyStore protocol
     # ------------------------------------------------------------------
+
+    @property
+    def audit_versions(self) -> tuple[str, str | None]:
+        primary, *parents = self._loaded_digests.values()
+        return primary, parents[0] if parents else None
 
     def get(self, skill_id: str) -> PolicyConfig:
         """Return the PolicyConfig for skill_id.
@@ -148,8 +155,9 @@ class LocalFilePolicyStore:
 
     def _read_yaml(self, path: Path) -> dict[str, Any]:
         """Read and parse a YAML file. Returns an empty dict for empty files."""
-        text = path.read_text(encoding="utf-8")
-        data = yaml.safe_load(text)
+        raw = path.read_bytes()
+        data = yaml.safe_load(raw.decode("utf-8"))
+        self._loaded_digests[path] = sha256(raw).hexdigest()
         if data is None:
             return {}
         if not isinstance(data, dict):

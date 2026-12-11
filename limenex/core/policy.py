@@ -686,6 +686,7 @@ class ReservationDecision:
     triggered_check_index: int | None = None
     replayed: bool = False
     pending_id: str | None = None
+    audit_evidence: dict | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.verdict not in ("ALLOW", "BLOCK", "ESCALATE"):

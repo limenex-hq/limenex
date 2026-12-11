@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -524,6 +525,95 @@ class SQLiteStateStore:
             (dimension, agent, lower, now, now, exclude),
         ).fetchone()[0]
 
+    def _amount_bounds(self, db, agent, dimension, now, lower, exclude=None):
+        base = self._settled_units(db, agent, dimension, now, lower)
+        sql = (
+            "SELECT exact_units(MIN(t.amount,0.0)), exact_units(MAX(t.amount,0.0)) "
+            "FROM reservations r JOIN targets t ON r.id=t.rid "
+            "WHERE r.agent=? AND t.dimension=? AND r.status IN ('active','pending')"
+        )
+        sql += " AND r.expires>? AND r.id IS NOT ?"
+        if lower is None:
+            neg, pos = db.execute(sql, (agent, dimension, now, exclude)).fetchone()
+        else:
+            neg, pos = db.execute(
+                sql + " AND r.created>? AND r.created<=?",
+                (agent, dimension, now, exclude, lower, now),
+            ).fetchone()
+        lo = base + int(neg or "0", 16)
+        hi = base + int(pos or "0", 16)
+        return base, lo, hi
+
+    @staticmethod
+    def _audit_scopes(checks, dimensions):
+        scopes = dict.fromkeys(
+            (c.dimension, c.metric, c.window_seconds) for c in checks
+        )
+        represented = {d for d, metric, _ in scopes if metric == "amount"}
+        for dimension in dimensions:
+            if dimension not in represented:
+                scopes[dimension, "amount", None] = None
+        return tuple(scopes)
+
+    def _audit_scope(self, db, agent, scope, now):
+        dim, metric, window = scope
+        lower = self._lower(db, dim, now, window)
+        if metric == "call_count":
+            return {"count": self._count_calls(db, agent, dim, lower, now)}
+        base, lo, hi = self._amount_bounds(db, agent, dim, now, lower)
+        return dict(
+            settled=_snapshot_amount(base),
+            lower=_snapshot_amount(lo),
+            upper=_snapshot_amount(hi),
+        )
+
+    @staticmethod
+    def _audit_diagnostic(event, reference, scope, exc):
+        try:
+            print(
+                f"Audit snapshot unavailable: {event} {reference} {scope}: {exc}",
+                file=sys.stderr,
+            )
+        except Exception:
+            pass  # An unavailable stderr must not interfere with settlement.
+
+    def _audit_totals(self, db, agent, scopes, now, event, reference):
+        rows = []
+        for dim, metric, window in scopes:
+            scope = (dim, metric, window)
+            try:
+                value = self._audit_scope(db, agent, scope, now)
+            except Exception as exc:
+                # This read is optional. Required comparisons and writes are outside it.
+                value = None
+                self._audit_diagnostic(event, reference, scope, exc)
+            rows.append(
+                dict(dimension=dim, metric=metric, window_seconds=window, value=value)
+            )
+        return rows
+
+    @staticmethod
+    def _audit_checks(checks, observed, expected):
+        return [
+            dict(
+                row,
+                operator=c.operator,
+                threshold=c.threshold,
+                comparison_delta=c.comparison_delta,
+                passed=passed,
+            )
+            for c, row, passed in zip(checks, observed, expected)
+        ]
+
+    @staticmethod
+    def _audit_changes(rid, targets, old, new):
+        return [
+            dict(
+                reservation_id=rid, dimension=d, amount=a, old_state=old, new_state=new
+            )
+            for d, a in targets.items()
+        ]
+
     def _passes(
         self,
         db: sqlite3.Connection,
@@ -547,24 +637,7 @@ class SQLiteStateStore:
                     }
                 )
             return count + 1 <= check.threshold
-        base = self._settled_units(db, agent, check.dimension, now, lower)
-        sql = (
-            "SELECT exact_units(MIN(t.amount,0.0)), exact_units(MAX(t.amount,0.0)) "
-            "FROM reservations r JOIN targets t ON r.id=t.rid "
-            "WHERE r.agent=? AND t.dimension=? AND r.status IN ('active','pending')"
-        )
-        sql += " AND r.expires>? AND r.id IS NOT ?"
-        if lower is None:
-            neg, pos = db.execute(
-                sql, (agent, check.dimension, now, exclude)
-            ).fetchone()
-        else:
-            neg, pos = db.execute(
-                sql + " AND r.created>? AND r.created<=?",
-                (agent, check.dimension, now, exclude, lower, now),
-            ).fetchone()
-        lo = base + int(neg or "0", 16)
-        hi = base + int(pos or "0", 16)
+        _, lo, hi = self._amount_bounds(db, agent, check.dimension, now, lower, exclude)
         if observations is not None:
             observations.append(
                 {
@@ -738,6 +811,7 @@ class SQLiteStateStore:
         binding_id=None,
         selector=None,
         occurrence_id=None,
+        audit=False,
     ):
         """Commit an observed policy prefix, or return None if it changed."""
         if len(expected) != len(request.checks):
@@ -757,7 +831,7 @@ class SQLiteStateStore:
                 ):
                     raise IdempotencyConflictError(request.idempotency_key)
                 return self._decision(db, prior["id"], replayed=True), prior["policy"]
-            observations = [] if verdict == "ESCALATE" else None
+            observations = [] if audit or verdict == "ESCALATE" else None
             for check, expected_pass in zip(request.checks, expected):
                 if observations is None:
                     passed = self._passes(db, request.agent_id, check, now)
@@ -767,6 +841,16 @@ class SQLiteStateStore:
                     )
                 if passed != expected_pass:
                     return None
+            if audit:
+                targets = (
+                    {t.dimension: t.amount for t in request.targets}
+                    if verdict != "BLOCK"
+                    else {}
+                )
+                scopes = self._audit_scopes(request.checks, targets)
+                before = self._audit_totals(
+                    db, request.agent_id, scopes, now, verdict, request.idempotency_key
+                )
             decision = self._insert_decision(
                 db, request, now, _identity(request), verdict, trigger
             )
@@ -795,6 +879,28 @@ class SQLiteStateStore:
                     occurrence_id=occurrence_id,
                 )
                 decision = replace(decision, pending_id=pending_id)
+            if audit:
+                hold = decision.reservation
+                evidence = dict(
+                    reached_checks=self._audit_checks(
+                        request.checks, observations, expected
+                    ),
+                    totals_before=before,
+                    totals_after=self._audit_totals(
+                        db,
+                        request.agent_id,
+                        scopes,
+                        now,
+                        verdict,
+                        hold.id if hold else request.idempotency_key,
+                    ),
+                    target_changes=(
+                        self._audit_changes(hold.id, targets, None, hold.status)
+                        if hold
+                        else []
+                    ),
+                )
+                decision = replace(decision, audit_evidence=evidence)
             return decision, policy
 
     def _insert_decision(self, db, request, now, identity, verdict, trigger):
@@ -835,8 +941,11 @@ class SQLiteStateStore:
         self._events(db, rid, "reservation", now)
         return self._decision(db, rid, replayed=False)
 
-    def _transition(self, rid: str, target: str) -> None:
-        error = None
+    def _settle_with_evidence(self, rid, checks=()):
+        return self._transition(rid, "settled", audit_checks=checks)
+
+    def _transition(self, rid: str, target: str, *, audit_checks=None):
+        error = evidence = None
         with self._transaction(write=True) as db:
             now = self._now()
             self._expire(db, now)
@@ -850,6 +959,24 @@ class SQLiteStateStore:
                 if row[0] not in allowed:
                     error = f"Cannot mark {rid} {target} from {row[0]}."
                 else:
+                    if audit_checks is not None:
+                        try:
+                            agent = db.execute(
+                                "SELECT agent FROM reservations WHERE id=?", (rid,)
+                            ).fetchone()[0]
+                            targets = dict(
+                                db.execute(
+                                    "SELECT dimension,amount FROM targets WHERE rid=? ORDER BY ordinal",
+                                    (rid,),
+                                )
+                            )
+                            scopes = self._audit_scopes(audit_checks, targets)
+                            before = self._audit_totals(
+                                db, agent, scopes, now, target, rid
+                            )
+                        except Exception as exc:
+                            scopes = targets = before = None
+                            self._audit_diagnostic(target, rid, "targets", exc)
                     if row[0] == "pending":
                         db.execute(
                             "UPDATE pending_requests SET status='rejected' "
@@ -860,9 +987,27 @@ class SQLiteStateStore:
                     db.execute(
                         "UPDATE reservations SET status=? WHERE id=?", (target, rid)
                     )
+                    if audit_checks is not None:
+                        evidence = dict(
+                            reached_checks=[],
+                            totals_before=before,
+                            totals_after=(
+                                None
+                                if scopes is None
+                                else self._audit_totals(
+                                    db, agent, scopes, now, target, rid
+                                )
+                            ),
+                            target_changes=(
+                                None
+                                if targets is None
+                                else self._audit_changes(rid, targets, row[0], target)
+                            ),
+                        )
         # Expiry discovered above is durable even when this operation is rejected.
         if error is not None:
             raise ReservationTransitionError(error)
+        return evidence
 
     @staticmethod
     def _create_pending(
@@ -967,6 +1112,7 @@ class SQLiteStateStore:
         exemptions=(),
         approver=None,
         reason=None,
+        audit=False,
     ):
         """Commit once; None means the checked ledger observations changed.
 
@@ -1051,6 +1197,17 @@ class SQLiteStateStore:
                             raise ReservationTransitionError(
                                 "Original hold cannot represent current checks."
                             )
+                if audit:
+                    checks = request.checks if request else ()
+                    new_targets = (
+                        {t.dimension: t.amount for t in request.targets}
+                        if operation == "edit" and verdict != "BLOCK"
+                        else {}
+                    )
+                    scopes = self._audit_scopes(checks, (*record.targets, *new_targets))
+                    before = self._audit_totals(
+                        db, record.agent_id, scopes, now, operation, rid
+                    )
                 successor = replacement = None
                 if operation == "reject" or operation == "edit" or verdict == "BLOCK":
                     self._events(db, rid, "released", now)
@@ -1124,7 +1281,36 @@ class SQLiteStateStore:
                 final = db.execute(
                     _PENDING_SELECT + " WHERE p.id=?", (now, pid)
                 ).fetchone()
-                return self._pending_record(db, final)
+                done = self._pending_record(db, final)
+                if audit:
+                    state = (
+                        "released"
+                        if operation in ("edit", "reject") or verdict == "BLOCK"
+                        else "active" if verdict == "ALLOW" else "pending"
+                    )
+                    changes = (
+                        self._audit_changes(rid, record.targets, "pending", state)
+                        if state != "pending"
+                        else []
+                    )
+                    if replacement:
+                        changes += self._audit_changes(
+                            replacement, new_targets, None, decision.reservation.status
+                        )
+                    done = replace(
+                        done,
+                        audit_evidence=dict(
+                            reached_checks=self._audit_checks(
+                                checks, observations, expected
+                            ),
+                            target_changes=changes,
+                            totals_before=before,
+                            totals_after=self._audit_totals(
+                                db, record.agent_id, scopes, now, operation, rid
+                            ),
+                        ),
+                    )
+                return done
         raise ReservationTransitionError(f"Expired pending request: {pid}")
 
     def get_pending(self, id: str) -> PendingRecord | None:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, get_args
 
@@ -42,6 +42,7 @@ class PendingRecord:
     blocking_policy: str | None = None
     replacement_rid: str | None = None
     successor_id: str | None = None
+    audit_evidence: dict | None = field(default=None, compare=False, repr=False)
 
 
 def _decode_kwargs(encoded: str) -> dict[str, Any]:
