@@ -141,6 +141,13 @@ Open `.limenex/state.json` to inspect recorded state at any time:
 }
 ```
 
+By default, `@engine.governed` raises on both `BLOCK` and `ESCALATE`. To handle
+a block in your agent loop while keeping escalation as an exception, use
+`@engine.governed("finance.spend", raise_on=("ESCALATE",))`. A blocked call
+returns an `EvaluationResult` without running the skill or recording state.
+Use `raise_on=()` to return both `BLOCK` and `ESCALATE` as `EvaluationResult`
+values. On `ALLOW`, the decorated skill still returns its own output.
+
 > For full worked examples — agent intent, escalation handling, approval loop, and framework integration — see [`examples/langgraph_example.ipynb`](https://github.com/limenex-hq/limenex/tree/main/examples) (LangGraph) and [`examples/crewai_example.ipynb`](https://github.com/limenex-hq/limenex/tree/main/examples) (CrewAI multi-agent crew with per-agent spend limits).
  
 ---

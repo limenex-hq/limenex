@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol, cast, get_args
 
@@ -15,6 +16,7 @@ from .policy import (
     _SET_OPERATOR_FNS,
     AsyncPolicyStore,
     AsyncStateStore,
+    BreachVerdict,
     DeterministicPolicy,
     PolicyStore,
     SemanticPolicy,
@@ -437,15 +439,17 @@ class PolicyEngine:
         self,
         skill_id: str,
         agent_id_param: str = "agent_id",
+        *,
+        raise_on: Collection[BreachVerdict] = ("BLOCK", "ESCALATE"),
     ) -> Callable:
         """Decorator that intercepts a skill call and evaluates it against policy.
 
         Fetches the agent_id from the decorated function's arguments at call
-        time using agent_id_param. Raises BlockedError or EscalationRequired
-        on non-ALLOW verdicts — the skill function is never executed in either
-        case. Calls engine.record() only after the skill returns successfully;
-        if the skill itself raises, the exception propagates and record() is
-        not called.
+        time using agent_id_param. By default, non-ALLOW verdicts raise.
+        A non-ALLOW verdict not in raise_on returns its EvaluationResult
+        instead. Neither path executes the skill or records state. On ALLOW,
+        the wrapper returns the skill's own output and records state only
+        after successful execution.
 
         Transparently supports both def and async def skill functions.
         Sync skills wrapped by @governed run evaluate() and record() via
@@ -461,14 +465,22 @@ class PolicyEngine:
                              skill_id known to the engine's policy_store.
             agent_id_param:  Name of the function argument that carries the
                              agent identifier. Defaults to "agent_id".
+            raise_on:        Non-ALLOW verdicts that raise instead of returning
+                             an EvaluationResult. Defaults to both verdicts.
 
         Raises:
-            BlockedError:           Verdict is BLOCK — skill was not executed.
-            EscalationRequired:     Verdict is ESCALATE — skill was not executed.
+            BlockedError: Verdict is BLOCK and is in raise_on.
+            EscalationRequired: Verdict is ESCALATE and is in raise_on.
             LimenexConfigError:     agent_id_param not found in skill arguments.
             LimenexAsyncError:      Sync skill called from a running event loop.
             UnregisteredSkillError: skill_id not registered in policy_store.
         """
+
+        if isinstance(raise_on, str):
+            raise LimenexConfigError("raise_on must be a collection, not a string.")
+        raising = frozenset(raise_on)
+        if not raising.issubset(("BLOCK", "ESCALATE")):
+            raise LimenexConfigError("raise_on may contain only BLOCK and ESCALATE.")
 
         def decorator(
             fn: Callable,
@@ -494,9 +506,11 @@ class PolicyEngine:
                     if self._audit_logger is not None:
                         self._audit_logger.log(result, dict(bound.arguments))
 
-                    if result.verdict == "BLOCK":
-                        raise BlockedError(result)
-                    if result.verdict == "ESCALATE":
+                    if result.verdict != "ALLOW":
+                        if result.verdict not in raising:
+                            return result
+                        if result.verdict == "BLOCK":
+                            raise BlockedError(result)
                         raise EscalationRequired(result)
                     ret = await fn(*args, **kwargs)
                     await self.record(result)
@@ -525,9 +539,11 @@ class PolicyEngine:
                         if self._audit_logger is not None:
                             self._audit_logger.log(result, dict(bound.arguments))
 
-                        if result.verdict == "BLOCK":
-                            raise BlockedError(result)
-                        if result.verdict == "ESCALATE":
+                        if result.verdict != "ALLOW":
+                            if result.verdict not in raising:
+                                return result
+                            if result.verdict == "BLOCK":
+                                raise BlockedError(result)
                             raise EscalationRequired(result)
                         ret = fn(*args, **kwargs)
                         await self.record(result)

@@ -19,11 +19,15 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
 
 from limenex.core.engine import (
     BlockedError,
     EscalationRequired,
+    EvaluationResult,
     LimenexAsyncError,
     LimenexConfigError,
     PolicyEngine,
@@ -345,3 +349,82 @@ async def test_audit_logger_called_on_escalate():
         await my_skill(agent_id="agent_1")
     assert len(logger.calls) == 1
     assert logger.calls[0][0] == "ESCALATE"
+
+
+@pytest.mark.parametrize("async_skill", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("policy_factory", "raise_on", "expected_error"),
+    [
+        (block_policy, ("ESCALATE",), None),
+        (escalate_policy, ("ESCALATE",), EscalationRequired),
+        (block_policy, (), None),
+        (escalate_policy, (), None),
+        (block_policy, ("BLOCK",), BlockedError),
+        (escalate_policy, ("BLOCK",), None),
+    ],
+)
+def test_raise_on_routes_refusals(
+    async_skill, policy_factory, raise_on, expected_error, monkeypatch
+):
+    policy = policy_factory()
+    logger = FakeAuditLogger()
+    engine, store = make_engine(policies=[policy], audit_logger=logger)
+    record = AsyncMock(wraps=engine.record)
+    monkeypatch.setattr(engine, "record", record)
+
+    def sync_fn(agent_id: str):
+        pytest.fail("A refused skill must not execute.")
+
+    async def async_fn(agent_id: str):
+        pytest.fail("A refused skill must not execute.")
+
+    skill = engine.governed("test_skill", raise_on=raise_on)(
+        async_fn if async_skill else sync_fn
+    )
+
+    def call():
+        value = skill(agent_id="agent_1")
+        return asyncio.run(value) if async_skill else value
+
+    if expected_error is None:
+        result = call()
+    else:
+        with pytest.raises(expected_error) as caught:
+            call()
+        result = caught.value.result
+
+    assert isinstance(result, EvaluationResult)
+    assert result.verdict == policy.breach_verdict
+    assert result.triggered_by is policy
+    assert (result.skill_id, result.agent_id) == ("test_skill", "agent_1")
+    assert logger.calls == [(policy.breach_verdict, {"agent_id": "agent_1"})]
+    record.assert_not_called()
+    assert store.recorded == []
+
+
+@pytest.mark.parametrize("async_skill", [False, True], ids=["sync", "async"])
+def test_raise_on_allow_returns_skill_output_and_records_after_success(async_skill):
+    engine, store = make_engine(policies=[allow_policy()])
+    output = object()
+
+    def sync_fn(caller_id: str):
+        assert store.recorded == []
+        return output
+
+    async def async_fn(caller_id: str):
+        return sync_fn(caller_id)
+
+    skill = engine.governed("test_skill", "caller_id", raise_on=())(
+        async_fn if async_skill else sync_fn
+    )
+    value = skill("agent_1")
+    result = asyncio.run(value) if async_skill else value
+    assert result is output
+    assert store.recorded == [("agent_1", "count", 1.0)]
+
+
+@pytest.mark.parametrize("invalid", ["BLOCK", ("ALLOW",), ("TYPO",)])
+def test_raise_on_rejects_invalid_verdict_configuration(invalid):
+    engine, _ = make_engine(policies=[allow_policy()])
+    with pytest.raises(LimenexConfigError, match="raise_on"):
+        engine.governed("test_skill", raise_on=invalid)
