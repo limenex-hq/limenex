@@ -11,6 +11,7 @@ import yaml
 
 from .policy import (
     _SET_OPERATOR_FNS,
+    _WINDOW_FIELDS,
     DeterministicPolicy,
     PolicyConfig,
     SemanticPolicy,
@@ -211,6 +212,16 @@ class LocalFilePolicyStore:
 
             policy_type = raw.get("type")
 
+            for name in _WINDOW_FIELDS:
+                if name in raw and (
+                    policy_type == "semantic"
+                    or raw.get("stateful") is False
+                    or raw.get("operator") in _SET_OPERATOR_FNS
+                    or raw[name] is None
+                ):
+                    raise ValueError(
+                        f"Invalid {name} at index {i} for skill '{skill_id}'."
+                    )
             if policy_type == "deterministic":
                 policies.append(self._deserialise_deterministic(skill_id, i, raw))
 
@@ -330,6 +341,7 @@ class LocalFilePolicyStore:
                     param=raw.get("param"),
                     breach_verdict=raw["breach_verdict"],
                     stateful=stateful,
+                    **{k: raw[k] for k in _WINDOW_FIELDS if k in raw},
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(

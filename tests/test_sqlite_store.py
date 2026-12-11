@@ -23,6 +23,7 @@ from limenex.core.stores import (
     LocalFileStateStore,
     migrate_json_to_sqlite,
     open_local_state_store,
+    recover_migration_provenance,
 )
 
 
@@ -647,6 +648,8 @@ def test_upgrade_preserves_prior_tables_and_rolls_back_failed_ddl(
     store = SQLiteStateStore(path)
     hold = store.reserve(_spend("pending", pending=True)).reservation
     with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE imported_reservations")
+        db.execute("DROP TABLE migration_provenance")
         db.execute("DROP TABLE admission_triggers")
         db.execute("DROP TABLE unknown_outcomes")
         db.execute("PRAGMA user_version=2")
@@ -680,3 +683,174 @@ def test_upgrade_preserves_prior_tables_and_rolls_back_failed_ddl(
         assert reopened.get("agent", "spend") == 40
         replay = reopened.reserve(_spend("pending", pending=True))
         assert replay.replayed and replay.reservation.id == hold.id
+
+
+def _legacy_import(path, source, raw):
+    source.write_bytes(raw)
+    migrate_json_to_sqlite(source, path)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE imported_reservations")
+        db.execute("DROP TABLE migration_provenance")
+        db.execute("PRAGMA user_version=3")
+
+
+def _ledger(path):
+    with sqlite3.connect(path) as db:
+        return [
+            db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in (
+                "reservations",
+                "targets",
+                "events",
+                "rollups",
+                "cutoffs",
+                "migrations",
+                "admission_triggers",
+                "unknown_outcomes",
+            )
+        ]
+
+
+def test_provenance_upgrade_rollback(tmp_path, monkeypatch):
+    from limenex.core import sqlite_store as module
+
+    path, source = tmp_path / "state.db", tmp_path / "state.json"
+    _legacy_import(path, source, b'{"spend":{"a":5}}')
+    before = _ledger(path)
+    with monkeypatch.context() as m:
+        m.setattr(module, "_PROVENANCE_DDL", (*module._PROVENANCE_DDL, "INVALID DDL"))
+        with pytest.raises(sqlite3.DatabaseError):
+            SQLiteStateStore(path)
+    assert _ledger(path) == before
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name IN ('migration_provenance','imported_reservations')"
+        ).fetchall()
+    assert SQLiteStateStore(path).get("a", "spend") == 5
+    assert _ledger(path) == before
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT state FROM migration_provenance").fetchone() == (
+            "unresolved",
+        )
+
+
+def test_recovery_collision_and_backup_selection(tmp_path):
+    import hashlib
+
+    from limenex.core.stores import _source_identity
+
+    source, path = tmp_path / "state.json", tmp_path / "state.db"
+    backup = tmp_path / "state.json.bak"
+    raw = b'{"spend":{"a":5}}'
+    source.write_bytes(raw)
+    backup.write_bytes(raw)
+    clock = Clock()
+    store = SQLiteStateStore(path, clock=clock, retention_seconds={"spend": 60})
+    store._import_snapshot(
+        _source_identity(source), hashlib.sha256(raw).hexdigest(), {"spend": {"a": 5}}
+    )
+    direct = ReservationRequest(
+        "real", "migration", "a", b"", (HoldTarget("spend", 5),), ()
+    )
+    rid = store.reserve(direct).reservation.id
+    store.settle(rid)
+    clock.now += timedelta(seconds=61)
+    store.sweep_expired()
+    with sqlite3.connect(path) as db:
+        expected = db.execute("SELECT rid FROM imported_reservations").fetchall()
+        assert len(expected) == 1 and expected[0] != (rid,)
+        db.execute("DROP TABLE imported_reservations")
+        db.execute("DROP TABLE migration_provenance")
+        db.execute("PRAGMA user_version=3")
+    changed = b'{"spend":{"a":999}}'
+    source.write_bytes(changed)
+    SQLiteStateStore(path)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        open_local_state_store(tmp_path)
+    before = _ledger(path)
+    for _ in range(2):
+        recover_migration_provenance(path, backup)
+        assert SQLiteStateStore(path).get("a", "spend") == 10
+    with pytest.raises(ValueError, match="digest"):
+        recover_migration_provenance(path, source)
+    with sqlite3.connect(path) as db:
+        assert (
+            db.execute("SELECT rid FROM imported_reservations").fetchall() == expected
+        )
+        assert db.execute(
+            "SELECT COUNT(*) FROM reservations WHERE status='settled' AND id NOT IN (SELECT rid FROM imported_reservations)"
+        ).fetchone() == (1,)
+    assert _ledger(path) == before
+    assert source.read_bytes() == changed and backup.read_bytes() == raw
+    with pytest.raises(ValueError, match="Ambiguous"):
+        open_local_state_store(tmp_path)
+
+
+def test_recovery_transaction_rollback(tmp_path, monkeypatch):
+    path, source = tmp_path / "state.db", tmp_path / "state.json"
+    _legacy_import(path, source, b'{"spend":{"a":5,"b":6}}')
+    with pytest.raises(sqlite3.DatabaseError):
+        recover_migration_provenance(path, source)
+    SQLiteStateStore(path)
+    before = _ledger(path)
+    connect = sqlite3.connect
+
+    def interrupted(*args, **kwargs):
+        db = connect(*args, **kwargs)
+
+        def authorize(op, table, column, schema, cause):
+            if op == sqlite3.SQLITE_UPDATE and table == "migration_provenance":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        return db
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", interrupted)
+        with pytest.raises(sqlite3.DatabaseError):
+            recover_migration_provenance(path, source)
+    assert _ledger(path) == before
+    with sqlite3.connect(path) as db:
+        assert not db.execute("SELECT rid FROM imported_reservations").fetchall()
+        assert db.execute("SELECT state FROM migration_provenance").fetchone() == (
+            "unresolved",
+        )
+    recover_migration_provenance(path, source)
+
+
+def test_recovery_rejects_mismatched_prefix(tmp_path):
+    path, source = tmp_path / "state.db", tmp_path / "state.json"
+    _legacy_import(path, source, b'{"spend":{"a":5}}')
+    SQLiteStateStore(path)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE targets SET amount=6")
+    with pytest.raises(ValueError, match="prefix"):
+        recover_migration_provenance(path, source)
+    with sqlite3.connect(path) as db:
+        assert not db.execute("SELECT rid FROM imported_reservations").fetchall()
+        assert db.execute("SELECT state FROM migration_provenance").fetchone() == (
+            "unresolved",
+        )
+
+
+def test_empty_recovery_requires_existing_database_and_evidence(tmp_path):
+    path, source = tmp_path / "state.db", tmp_path / "state.json"
+    source.write_bytes(b"{}")
+    with pytest.raises(sqlite3.OperationalError):
+        recover_migration_provenance(path, source)
+    assert not path.exists()
+    SQLiteStateStore(path)
+    with pytest.raises(ValueError, match="one recorded migration"):
+        recover_migration_provenance(path, source)
+    _legacy_import(path, source, b"{}")
+    SQLiteStateStore(path)
+    with pytest.raises(FileNotFoundError):
+        recover_migration_provenance(path, tmp_path / "missing")
+    recover_migration_provenance(path, source)
+    with sqlite3.connect(path) as db:
+        assert not db.execute("SELECT rid FROM imported_reservations").fetchall()
+        assert db.execute("SELECT state FROM migration_provenance").fetchone() == (
+            "verified",
+        )

@@ -26,7 +26,7 @@ from .policy import (
 __all__ = ["SQLiteStateStore"]
 
 _APPLICATION_ID = 0x4C4D4E58  # LMNX
-_VERSION = 3
+_VERSION = 4
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SECOND = 1_000_000
 
@@ -108,7 +108,16 @@ _ADDITIONS = (
     "CREATE TABLE unknown_outcomes (rid TEXT PRIMARY KEY NOT NULL "
     "REFERENCES reservations(id), logged_at INTEGER NOT NULL)",
 )
-_SCHEMA = _SCHEMA_V2 + _ADDITIONS
+_SCHEMA_V3 = _SCHEMA_V2 + _ADDITIONS
+_PROVENANCE_DDL = (
+    "CREATE TABLE migration_provenance (source TEXT PRIMARY KEY NOT NULL "
+    "REFERENCES migrations(source), state TEXT NOT NULL "
+    "CHECK(state IN ('verified','unresolved')))",
+    "CREATE TABLE imported_reservations (rid TEXT PRIMARY KEY NOT NULL "
+    "REFERENCES reservations(id), source TEXT NOT NULL "
+    "REFERENCES migration_provenance(source))",
+)
+_SCHEMA = _SCHEMA_V3 + _PROVENANCE_DDL
 
 
 def _units(amount: float) -> int:
@@ -152,20 +161,32 @@ def _duration(value: int) -> int:
     return value
 
 
+class _UnavailableHistory(ValueError):
+    """The store cannot establish a total for this particular check."""
+
+
 def _identity(request: ReservationRequest) -> bytes:
     # Integers and equal floats (including signed zero) have the same identity.
     def amount_key(amount: float) -> tuple[int, int]:
         return amount.as_integer_ratio()
 
     targets = sorted((t.dimension, amount_key(t.amount)) for t in request.targets)
-    windows = sorted({(c.dimension, c.window_seconds or 0) for c in request.checks})
+    if any(c.metric == "call_count" for c in request.checks):
+        bindings = sorted(
+            {(c.metric, c.dimension, c.window_seconds or 0) for c in request.checks}
+        )
+    else:
+        # Preserve identities already persisted by amount-only callers.
+        bindings = sorted(
+            {(c.dimension, c.window_seconds or 0) for c in request.checks}
+        )
     return json.dumps(
         [
             request.skill_id,
             request.agent_id,
             request.argument_identity.hex(),
             targets,
-            windows,
+            bindings,
         ],
         separators=(",", ":"),
         ensure_ascii=True,
@@ -250,20 +271,19 @@ class SQLiteStateStore:
                 Path(name + suffix).unlink(missing_ok=True)
 
     @staticmethod
-    def _validate(db: sqlite3.Connection) -> None:
+    def _validate(db: sqlite3.Connection, *, upgrade: bool = True) -> None:
         app_id = db.execute("PRAGMA application_id").fetchone()[0]
         if app_id != _APPLICATION_ID:
             raise sqlite3.DatabaseError("Not a recognized Limenex state database.")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (2, _VERSION):
+        if version not in (2, 3, _VERSION) or (not upgrade and version != _VERSION):
             raise sqlite3.DatabaseError(
                 f"Unsupported Limenex schema version {version}."
             )
 
         # Compare our own versioned DDL, including constraints and indexes.
-        expected = {
-            " ".join(s.split()) for s in (_SCHEMA_V2 if version == 2 else _SCHEMA)
-        }
+        schema = {2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA}[version]
+        expected = {" ".join(s.split()) for s in schema}
         actual = {
             " ".join(row[0].split())
             for row in db.execute(
@@ -277,6 +297,12 @@ class SQLiteStateStore:
         if version == 2:
             for statement in _ADDITIONS:
                 db.execute(statement)
+        if version < 4:
+            for statement in _PROVENANCE_DDL:
+                db.execute(statement)
+            db.execute(
+                "INSERT INTO migration_provenance SELECT source, 'unresolved' FROM migrations"
+            )
             db.execute(f"PRAGMA user_version={_VERSION}")
 
     @contextmanager
@@ -348,7 +374,7 @@ class SQLiteStateStore:
             "SELECT through_us FROM cutoffs WHERE dimension=?", (dimension,)
         ).fetchone()
         if row is not None and lower < row[0]:
-            raise ValueError(
+            raise _UnavailableHistory(
                 f"Requested window includes pruned history for {dimension!r}."
             )
         return lower
@@ -383,10 +409,44 @@ class SQLiteStateStore:
             units = self._settled_units(db, agent_id, dimension, now, lower)
             return float(Fraction(units, _UNIT_DENOMINATOR))
 
+    supports_call_count = True
+
+    @staticmethod
+    def _count_calls(db, agent, dimension, lower, now):
+        # Missing provenance matters only for a matching candidate in this window.
+        candidates = db.execute(
+            "SELECT r.identity,t.amount FROM migration_provenance p "
+            "JOIN migrations m USING(source) JOIN reservations r ON r.created=m.imported_at "
+            "JOIN targets t ON t.rid=r.id WHERE p.state='unresolved' "
+            "AND r.agent=? AND t.dimension=? AND r.status='settled' "
+            "AND r.created>? AND r.created<=?",
+            (agent, dimension, lower, now),
+        )
+        for identity, amount in candidates:
+            probe = ReservationRequest(
+                "probe", "migration", agent, b"", (HoldTarget(dimension, amount),), ()
+            )
+            if identity == _identity(probe):
+                raise _UnavailableHistory(
+                    f"Unresolved call history for {dimension!r}; use recover_migration_provenance()."
+                )
+        return db.execute(
+            "SELECT COUNT(*) FROM targets t JOIN reservations r ON r.id=t.rid "
+            "WHERE t.dimension=? AND r.agent=? AND r.created>? AND r.created<=? "
+            "AND (r.status='settled' OR (r.status IN ('active','pending') AND r.expires>?)) "
+            "AND NOT EXISTS (SELECT 1 FROM imported_reservations i WHERE i.rid=r.id)",
+            (dimension, agent, lower, now, now),
+        ).fetchone()[0]
+
     def _passes(
         self, db: sqlite3.Connection, agent: str, check: ReservationCheck, now: int
     ) -> bool:
         lower = self._lower(db, check.dimension, now, check.window_seconds)
+        if check.metric == "call_count":
+            return (
+                self._count_calls(db, agent, check.dimension, lower, now) + 1
+                <= check.threshold
+            )
         base = self._settled_units(db, agent, check.dimension, now, lower)
         base += _units(check.comparison_delta)
         sql = (
@@ -428,6 +488,18 @@ class SQLiteStateStore:
         with self._transaction(write=False) as db:
             now = self._now()
             return tuple(self._passes(db, agent_id, check, now) for check in checks)
+
+    def inspect_ordered_checks(self, agent_id, checks):
+        """Return observations from one snapshot, deferring only missing history."""
+        with self._transaction(write=False) as db:
+            now = self._now()
+            observations = []
+            for check in checks:
+                try:
+                    observations.append(self._passes(db, agent_id, check, now))
+                except _UnavailableHistory as exc:
+                    observations.append(exc)
+            return tuple(observations)
 
     @staticmethod
     def _decision(
@@ -566,6 +638,11 @@ class SQLiteStateStore:
 
         pending = verdict == "ESCALATE"
         ttl = request.pending_ttl_seconds if pending else request.execution_ttl_seconds
+        expires = now + ttl * _SECOND
+        if expires > _micros(datetime.max.replace(tzinfo=timezone.utc)):
+            raise ValueError(
+                "Reservation expiry exceeds the supported UTC datetime range."
+            )
         rid = uuid4().hex
         db.execute(
             "INSERT INTO reservations "
@@ -579,7 +656,7 @@ class SQLiteStateStore:
                 verdict,
                 trigger,
                 now,
-                now + ttl * _SECOND,
+                expires,
                 "pending" if pending else "active",
             ),
         )
@@ -663,6 +740,13 @@ class SQLiteStateStore:
                 raise ValueError("Migration requires an unused destination database.")
 
             now = self._now()
+            db.execute(
+                "INSERT INTO migrations(source,digest,imported_at) VALUES (?,?,?)",
+                (source, digest, now),
+            )
+            db.execute(
+                "INSERT INTO migration_provenance VALUES (?, 'verified')", (source,)
+            )
             for dimension, agents in balances.items():
                 for agent, amount in agents.items():
                     request = ReservationRequest(
@@ -681,11 +765,9 @@ class SQLiteStateStore:
                     db.execute(
                         "UPDATE reservations SET status='settled' WHERE id=?", (rid,)
                     )
-
-            db.execute(
-                "INSERT INTO migrations(source,digest,imported_at) VALUES (?,?,?)",
-                (source, digest, now),
-            )
+                    db.execute(
+                        "INSERT INTO imported_reservations VALUES (?,?)", (rid, source)
+                    )
 
     def sweep_expired(self) -> int:
         """Expire due reservations, prune configured dimensions, return expiry count."""

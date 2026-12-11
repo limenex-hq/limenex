@@ -34,6 +34,7 @@ from .policy import (
     UnregisteredSkillError,
     Verdict,
     _as_ledger_amount,
+    _duration_seconds,
 )
 
 __all__ = [
@@ -298,6 +299,9 @@ class PolicyEngine:
         self._llm_evaluator = llm_evaluator
         self._audit_logger = audit_logger
         self._call_key = ContextVar("limenex_call_key", default=None)
+        self._legacy_dispatch_args = ContextVar(
+            "limenex_legacy_dispatch_args", default=None
+        )
         self._legacy_warned = False
 
         # Cached once at instantiation — store types are immutable after init.
@@ -347,7 +351,18 @@ class PolicyEngine:
 
         if hasattr(self._state_store, "reserve_many"):
             return await self._atomic(skill_id, agent_id, kwargs, config.policies, None)
-        return await self._evaluate_legacy(skill_id, agent_id, kwargs, config.policies)
+        executing = self._legacy_dispatch_args.get() is kwargs
+        if not executing:
+            return await self._evaluate_legacy(
+                skill_id, agent_id, kwargs, config.policies
+            )
+        token = self._legacy_dispatch_args.set(None)
+        try:
+            return await self._evaluate_legacy(
+                skill_id, agent_id, kwargs, config.policies, executing=True
+            )
+        finally:
+            self._legacy_dispatch_args.reset(token)
 
     async def lookup_call(self, skill_id, agent_id, kwargs, key):
         lookup = getattr(self._state_store, "lookup_call", None)
@@ -421,12 +436,44 @@ class PolicyEngine:
                         policy.value,
                         delta,
                         policy.breach_verdict,
+                        (
+                            _duration_seconds(policy.window, "window")
+                            if policy.window
+                            else None
+                        ),
                     ),
                     delta if policy.param is not None else 1.0,
                 )
             except (KeyError, ValueError, TypeError) as exc:
                 errors[i] = exc
-        inspect_checks = getattr(store, "inspect_checks", None)
+        checks = {}
+        unsupported = {}
+        for i, (amount_check, _) in numeric.items():
+            checks[i] = [amount_check]
+            policy = policies[i]
+            if policy.velocity_count is not None:
+                if getattr(store, "supports_call_count", False) is not True:
+                    unsupported[i] = (
+                        f"Store lacks call-count support for {policy.dimension!r}."
+                    )
+                else:
+                    checks[i].append(
+                        ReservationCheck(
+                            policy.dimension,
+                            "lte",
+                            policy.velocity_count,
+                            1,
+                            policy.breach_verdict,
+                            _duration_seconds(
+                                policy.velocity_window or policy.window or "1h",
+                                "velocity_window",
+                            ),
+                            "call_count",
+                        )
+                    )
+        inspect_checks = getattr(store, "inspect_ordered_checks", None) or getattr(
+            store, "inspect_checks", None
+        )
         ordered = getattr(store, "reserve_ordered", None)
         direct = key is not None and ordered is None
         if direct and len(numeric) + len(errors) != len(policies):
@@ -436,11 +483,16 @@ class PolicyEngine:
         outcomes = {}
         if numeric and not direct:
             values = await _resolved(
-                inspect_checks(agent, tuple(c for c, _ in numeric.values()))
+                inspect_checks(
+                    agent, tuple(c for group in checks.values() for c in group)
+                )
             )
-            if len(values) != len(numeric):
+            if len(values) != sum(map(len, checks.values())):
                 raise LimenexConfigError("Incomplete admission snapshot.")
-            outcomes = dict(zip(numeric, values))
+            results = iter(values)
+            outcomes = {
+                i: [next(results) for _ in group] for i, group in checks.items()
+            }
         verdict, trigger = "ALLOW", None
         reached, observed = [], []
         reached_targets = {}
@@ -453,14 +505,24 @@ class PolicyEngine:
                 raise LimenexConfigError(str(errors[i])) from errors[i]
             if i in numeric:
                 check, amount = numeric[i]
-                reached.append(check)
                 reached_targets.setdefault(check.dimension, amount)
                 if direct:
+                    if i in unsupported:
+                        raise LimenexConfigError(unsupported[i])
+                    reached.extend(checks[i])
                     continue
-                observed.append(outcomes[i])
-                if outcomes[i]:
+                for candidate, passed in zip(checks[i], outcomes[i]):
+                    if isinstance(passed, Exception):
+                        raise passed
+                    reached.append(candidate)
+                    observed.append(passed)
+                    if not passed:
+                        verdict = policy.breach_verdict
+                        break
+                else:
+                    if i in unsupported:
+                        raise LimenexConfigError(unsupported[i])
                     continue
-                verdict = policy.breach_verdict
             else:
                 result = await self._evaluate_legacy(skill, agent, kwargs, [policy])
                 if result.verdict == "ALLOW":
@@ -496,6 +558,14 @@ class PolicyEngine:
             _identity_bytes(kwargs),
             tuple(HoldTarget(d, a) for d, a in targets.items()),
             tuple(reached),
+            execution_ttl_seconds=min(
+                (
+                    policies[i].reservation_ttl_seconds
+                    for i in numeric
+                    if policies[i].reservation_ttl_seconds is not None
+                ),
+                default=300,
+            ),
         )
         if direct:
             decision = await _resolved(store.reserve_many(req))
@@ -503,7 +573,9 @@ class PolicyEngine:
             text = (
                 None
                 if index is None or decision.replayed
-                else _policy_text(policies[index])
+                else _policy_text(
+                    policies[[i for i, group in checks.items() for _ in group][index]]
+                )
             )
             return _result(skill, agent, decision, text)
         committed = await _resolved(
@@ -511,7 +583,9 @@ class PolicyEngine:
         )
         return None if committed is None else _result(skill, agent, *committed)
 
-    async def _evaluate_legacy(self, skill_id, agent_id, kwargs, policies):
+    async def _evaluate_legacy(
+        self, skill_id, agent_id, kwargs, policies, *, executing=False
+    ):
         record_targets: list[tuple[str, float]] = []
         for policy in policies:
 
@@ -577,6 +651,10 @@ class PolicyEngine:
                         # (if param set), evaluate sum against policy.value.
                         # On pass, record (dimension, value) for persistence.
                         # --------------------------------------------------
+                        if policy.window is not None:
+                            raise LimenexConfigError(
+                                f"Store lacks window {policy.window!r} for {policy.dimension!r}."
+                            )
                         if self._state_store_get_is_async:
                             current = await cast(
                                 AsyncStateStore, self._state_store
@@ -600,6 +678,14 @@ class PolicyEngine:
                                 triggered_by=policy,
                             )
 
+                        if policy.velocity_count is not None:
+                            raise LimenexConfigError(
+                                f"Store lacks call-count support for {policy.dimension!r}."
+                            )
+                        if executing and policy.reservation_ttl_seconds is not None:
+                            raise LimenexConfigError(
+                                f"Store cannot enforce reservation TTL for {policy.dimension!r}."
+                            )
                         record_targets.append(
                             (
                                 policy.dimension,
@@ -741,7 +827,11 @@ class PolicyEngine:
                             stacklevel=3,
                         )
                         self._legacy_warned = True
-                    result = await self.evaluate(skill, agent, arguments)
+                    token_args = self._legacy_dispatch_args.set(arguments)
+                    try:
+                        result = await self.evaluate(skill, agent, arguments)
+                    finally:
+                        self._legacy_dispatch_args.reset(token_args)
             if self._audit_logger is not None:
                 self._audit_logger.log(
                     deepcopy(result), deepcopy(arguments) if atomic else arguments

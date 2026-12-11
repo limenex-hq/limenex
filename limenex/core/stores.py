@@ -8,15 +8,21 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import tempfile
 import threading
 import warnings
 from pathlib import Path
 
-from .policy import _as_ledger_amount
-from .sqlite_store import SQLiteStateStore
+from .policy import HoldTarget, ReservationRequest, _as_ledger_amount
+from .sqlite_store import SQLiteStateStore, _identity
 
-__all__ = ["LocalFileStateStore", "migrate_json_to_sqlite", "open_local_state_store"]
+__all__ = [
+    "LocalFileStateStore",
+    "migrate_json_to_sqlite",
+    "open_local_state_store",
+    "recover_migration_provenance",
+]
 
 
 class LocalFileStateStore:
@@ -228,3 +234,83 @@ def open_local_state_store(
         legacy._read()
         return legacy
     return SQLiteStateStore(database)
+
+
+def recover_migration_provenance(
+    sqlite_path: str | Path, evidence_path: str | Path
+) -> None:
+    """Verify historical import IDs without reimporting balances or selecting a store."""
+    evidence = Path(evidence_path)
+    raw = evidence.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    uri = Path(sqlite_path).absolute().as_uri() + "?mode=rw"
+    db = sqlite3.connect(uri, uri=True, isolation_level=None)
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        SQLiteStateStore._validate(db, upgrade=False)
+        rows = db.execute(
+            "SELECT m.source,m.digest,m.imported_at,p.state FROM migrations m "
+            "LEFT JOIN migration_provenance p USING(source)"
+        ).fetchall()
+        if len(rows) != 1:
+            raise ValueError("Expected exactly one recorded migration.")
+        source, recorded, timestamp, state = rows[0]
+        if recorded != digest:
+            raise ValueError("Evidence digest differs from the recorded migration.")
+        balances = _decode_balances(raw, evidence)
+        if state == "verified":
+            db.commit()
+            return
+        if (
+            state != "unresolved"
+            or db.execute("SELECT 1 FROM imported_reservations LIMIT 1").fetchone()
+        ):
+            raise ValueError("Inconsistent migration provenance.")
+        entries = [
+            (d, a, v) for d, agents in balances.items() for a, v in agents.items()
+        ]
+        prefix = db.execute(
+            "SELECT e.rid,e.agent,e.dimension,e.amount,e.usage_at,e.logged_at,"
+            "r.agent,r.identity,r.created,r.status,r.verdict,t.ordinal,t.dimension,t.amount,"
+            "(SELECT COUNT(*) FROM targets WHERE rid=r.id) "
+            "FROM events e JOIN reservations r ON r.id=e.rid "
+            "LEFT JOIN targets t ON t.rid=r.id AND t.ordinal=0 "
+            "WHERE e.kind='reservation' ORDER BY e.seq LIMIT ?",
+            (len(entries),),
+        ).fetchall()
+        ids = []
+        if len(prefix) != len(entries):
+            raise ValueError("Incomplete historical import prefix.")
+        for (dimension, agent, value), (rid, *fields) in zip(entries, prefix):
+            req = ReservationRequest(
+                "evidence", "migration", agent, b"", (HoldTarget(dimension, value),), ()
+            )
+            if fields != [
+                agent,
+                dimension,
+                value,
+                timestamp,
+                timestamp,
+                agent,
+                _identity(req),
+                timestamp,
+                "settled",
+                "ALLOW",
+                0,
+                dimension,
+                value,
+                1,
+            ]:
+                raise ValueError(
+                    "Historical import prefix does not match the evidence."
+                )
+            ids.append((rid, source))
+        db.executemany("INSERT INTO imported_reservations VALUES (?,?)", ids)
+        db.execute(
+            "UPDATE migration_provenance SET state='verified' WHERE source=?", (source,)
+        )
+        db.commit()
+    finally:
+        db.close()  # An uncommitted transaction is rolled back.

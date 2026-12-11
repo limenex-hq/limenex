@@ -5,6 +5,7 @@ policy.py — Core policy definitions for Limenex.
 from __future__ import annotations
 
 import math
+import re
 import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -127,6 +128,28 @@ class UnregisteredSkillError(Exception):
 # ---------------------------------------------------------------------------
 # DeterministicPolicy
 # ---------------------------------------------------------------------------
+
+
+_WINDOW_FIELDS = (
+    "window",
+    "velocity_count",
+    "velocity_window",
+    "reservation_ttl_seconds",
+)
+
+
+_MAX_POLICY_SECONDS = 2_147_483_647
+
+
+def _duration_seconds(value: str, field: str) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*[smhd]", value):
+        raise ValueError(
+            f"{field} requires a positive duration with suffix s, m, h, or d."
+        )
+    scale = {"s": 1, "m": 60, "h": 3600, "d": 86400}[value[-1]]
+    if len(value[:-1]) > 10 or int(value[:-1]) > _MAX_POLICY_SECONDS // scale:
+        raise ValueError(f"{field} cannot exceed {_MAX_POLICY_SECONDS} seconds.")
+    return int(value[:-1]) * scale
 
 
 @dataclass
@@ -254,8 +277,27 @@ class DeterministicPolicy:
     breach_verdict: BreachVerdict = "ESCALATE"
     stateful: bool = True
     values: frozenset[str] | None = None
+    window: str | None = None
+    velocity_count: int | None = None
+    velocity_window: str | None = None
+    reservation_ttl_seconds: int | None = None
 
     def __post_init__(self) -> None:
+        for name in _WINDOW_FIELDS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not self.stateful or self.operator in _SET_OPERATOR_FNS:
+                raise ValueError(f"{name} requires a stateful numeric policy.")
+            if name in ("window", "velocity_window"):
+                _duration_seconds(value, name)
+            elif type(value) is not int or value <= 0:
+                raise ValueError(f"{name} requires a positive integer.")
+            elif name == "reservation_ttl_seconds" and value > _MAX_POLICY_SECONDS:
+                raise ValueError(f"{name} cannot exceed {_MAX_POLICY_SECONDS} seconds.")
+        if self.velocity_window is not None and self.velocity_count is None:
+            raise ValueError("velocity_window requires velocity_count.")
+
         # --- dimension ---
         self.dimension = self.dimension.strip()
         if not self.dimension:
@@ -546,6 +588,7 @@ class ReservationCheck:
     comparison_delta: float
     breach_verdict: BreachVerdict
     window_seconds: int | None = None
+    metric: Literal["amount", "call_count"] = "amount"
 
 
 @dataclass(frozen=True)
@@ -583,6 +626,16 @@ class ReservationRequest:
             dimensions.add(target.dimension)
 
         for check in self.checks:
+            if check.metric not in ("amount", "call_count"):
+                raise ValueError("Unknown admission metric.")
+            if check.metric == "call_count" and (
+                check.window_seconds is None
+                or check.operator != "lte"
+                or check.comparison_delta != 1
+                or type(check.threshold) is not int
+                or check.threshold <= 0
+            ):
+                raise ValueError("Invalid projected call-count check.")
             if check.dimension not in dimensions:
                 raise ValueError("Each check must refer to a hold target.")
             if check.operator not in _NUMERIC_OPERATOR_FNS:

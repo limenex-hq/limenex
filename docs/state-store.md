@@ -32,6 +32,45 @@ failure, retry with the **same key**. If the status is `unknown`, check the
 provider before starting another attempt: expiry frees capacity, but does
 not prove the original action failed.
 
+## Configure an amount limit and a call limit
+
+In `policies.yaml`, use `lte` for an inclusive ceiling. This policy allows
+up to $50 per agent in 24 hours and at most ten charges in one hour:
+
+```yaml
+finance.charge:
+  policies:
+    - type: deterministic
+      dimension: spend
+      operator: lte
+      value: 50
+      param: amount
+      breach_verdict: BLOCK
+      window: 24h
+      velocity_count: 10
+      velocity_window: 1h
+```
+
+The tenth charge can pass; an eleventh is refused even if the tenth is
+still in flight. A zero-dollar charge uses one call slot. Use the same
+`agent_id` (for example, `"org"`) for calls that should share a budget.
+
+Use a positive integer followed by `s`, `m`, `h`, or `d` for a window.
+Omitting `window` keeps lifetime amount accounting. `velocity_window`
+requires `velocity_count`; its default is the amount window, or `1h` if
+there is none. These fields apply only to stateful numeric policies.
+
+Amount and velocity windows and explicit execution TTLs are limited to
+2,147,483,647 seconds (inclusive). Admission also requires the expiry to
+fit within the UTC datetime range.
+
+Set `reservation_ttl_seconds` to change how long an execution hold remains
+valid, not how far back a limit looks. The shortest explicit TTL applies;
+without one, execution holds last 300 seconds. Pending expiry is unchanged.
+Use SQLite for these policies: a legacy `get`/`record` store cannot inspect
+a rolling limit or enforce an explicit TTL, even if a lifetime inspection
+returns `ALLOW`.
+
 ## Admission
 
 Resolve the idempotency key before checking capacity. For a bound key,
@@ -139,6 +178,31 @@ instead of using automatic selection. After new activity, preserve the
 database and its WAL files and reconcile balances, holds, and unknown
 outcomes first. The backup has no later settlements or retry keys; do not
 blindly replay calls against it.
+
+### Recover call counts after an older JSON import
+
+An imported balance contributes its amount but is not a call. New imports
+record this distinction. If a count check reports unresolved import history,
+open the database directly to upgrade its schema, then verify the import
+using the original JSON bytes or a matching backup:
+
+```python
+from limenex.core.sqlite_store import SQLiteStateStore
+from limenex.core.stores import recover_migration_provenance
+
+store = SQLiteStateStore(".limenex/state.db")
+recover_migration_provenance(".limenex/state.db", ".limenex/state.json.bak")
+```
+
+Recovery marks the verified import IDs. It does not reimport balances,
+change retry keys, or rewrite either JSON file. If the live JSON changed,
+a matching backup can recover the database, but `open_local_state_store()`
+still refuses automatic selection. Use the explicitly opened `store` if
+SQLite is the intended source of truth.
+
+Without matching evidence, amount checks remain usable. A count window that
+could include an unidentified import fails closed; do not edit the backup
+or discard the database to clear the error.
 
 ### Limit retained history
 
