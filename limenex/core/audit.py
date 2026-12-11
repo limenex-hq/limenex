@@ -28,6 +28,8 @@ class LocalAuditLogger:
     complete record includes prev_hash and hash. An unchained legacy log
     must be archived before writing a fresh chain. Append failures are
     reported on stderr without changing the governed action's outcome.
+    Call arguments (kwargs) are logged without redaction, so restrict access
+    to logs that may contain credentials, personal data, or message contents.
 
     Args:
         path: Audit log path. Defaults to .limenex/audit.log.

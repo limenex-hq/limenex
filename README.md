@@ -17,13 +17,16 @@ Govern the call that reaches the executor: an advisory check alone does not
 reserve capacity, and Limenex does not intercept calls made outside the
 governed skill.
 
+PyYAML is the only runtime dependency; SQLite support is built in, and
+0.2.0 documents the store interface for PostgreSQL and Redis but ships
+no adapter for either.
+
 ## Quickstart
 
-This example uses the 0.2.0 development branch. From a checkout of
-`0.2.0-stateful`, install it into your active Python environment:
+Install Limenex into your active Python environment:
 
 ```bash
-python -m pip install -e .
+python -m pip install limenex
 ```
 
 In a fresh working directory, save this as `policies.yaml`:

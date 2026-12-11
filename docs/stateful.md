@@ -102,7 +102,11 @@ was dispatched and whose effect is unknown.
 
 **After restart:** open the same SQLite database, construct the skill
 with the intended executor, and register the same versioned binding used
-by the submitting worker before approval or edit. For the spend example:
+by the submitting worker before approval or edit. If the request was created
+without a durable executor binding, a restarted worker can inspect it and
+reject it while pending, or let it expire, but cannot approve or edit it.
+
+For the spend example:
 
 ```python
 from limenex.skills.finance import make_spend
