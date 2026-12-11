@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from threading import RLock
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from limenex.core.policy import (
     ReservationTransitionError,
     StateStore,
 )
+from limenex.core.sqlite_store import SQLiteStateStore
 
 _LIVE = {"active", "pending"}
 
@@ -76,9 +78,9 @@ class MemoryReservations:
         )
 
     def _in_window(self, timestamp: datetime, seconds: int | None) -> bool:
-        return timestamp <= self.clock.now and (
-            seconds is None or timestamp > self.clock.now - timedelta(seconds=seconds)
-        )
+        if seconds is None:
+            return True
+        return self.clock.now - timedelta(seconds=seconds) < timestamp <= self.clock.now
 
     def get(
         self, agent_id: str, dimension: str, window_seconds: int | None = None
@@ -96,9 +98,15 @@ class MemoryReservations:
             )
 
     def _passes(self, agent_id: str, check: ReservationCheck) -> bool:
-        base = (
-            self.get(agent_id, check.dimension, check.window_seconds)
-            + check.comparison_delta
+        base = sum(
+            (
+                Fraction(amount)
+                for agent, dimension, timestamp, amount in self.events
+                if agent == agent_id
+                and dimension == check.dimension
+                and self._in_window(timestamp, check.window_seconds)
+            ),
+            Fraction(check.comparison_delta),
         )
         lower = upper = base
         for entry in self.by_id.values():
@@ -112,10 +120,10 @@ class MemoryReservations:
                 for target in r.targets:
                     if target.dimension != check.dimension:
                         continue
-                    lower += min(target.amount, 0.0)
-                    upper += max(target.amount, 0.0)
+                    lower += min(Fraction(target.amount), 0)
+                    upper += max(Fraction(target.amount), 0)
 
-        threshold = check.threshold
+        threshold = Fraction(check.threshold)
         match check.operator:
             case "lt":
                 return upper < threshold
@@ -230,9 +238,11 @@ def clock() -> Clock:
     return Clock()
 
 
-@pytest.fixture
-def store(clock: Clock) -> ReservationStateStore:
-    return MemoryReservations(clock)
+@pytest.fixture(params=["memory", "sqlite"])
+def store(request, clock: Clock, tmp_path) -> ReservationStateStore:
+    if request.param == "memory":
+        return MemoryReservations(clock)
+    return SQLiteStateStore(tmp_path / "state.db", clock=lambda: clock.now)
 
 
 def spend(key: str, amount: float = 10, limit: float = 10) -> ReservationRequest:
@@ -644,3 +654,115 @@ async def test_legacy_async_get_record_remains_non_atomic():
     assert not isinstance(legacy, AsyncReservationStateStore)
     await legacy.record("a", "calls", 1)
     assert await legacy.get("a", "calls") == 1
+
+
+@pytest.mark.parametrize("settled", [False, True], ids=["live", "settled"])
+def test_lifetime_capacity_survives_backward_clock(store, clock, settled):
+    clock.now += timedelta(seconds=10)
+    req = spend("first")
+    first = store.reserve(req)
+    assert first.may_dispatch
+    if settled:
+        store.settle(reservation(first).id)
+
+    clock.now -= timedelta(seconds=1)
+    assert store.get("agent", "spend") == (10 if settled else 0)
+    assert store.reserve(spend("second")).verdict == "BLOCK"
+
+    # Finite windows still exclude timestamps later than the sampled clock.
+    assert store.get("agent", "spend", 60) == 0
+    finite = replace(
+        req,
+        idempotency_key="windowed",
+        checks=(replace(req.checks[0], window_seconds=60),),
+    )
+    assert store.reserve(finite).may_dispatch
+
+
+@pytest.mark.parametrize("window", [None, 60], ids=["lifetime", "finite"])
+def test_exact_admission_blocks_first_unit_above_full_cap(store, window):
+    cap = float(2**53)
+    store.record("agent", "spend", cap)
+    req = spend("retry", 1.0, cap)
+    req = replace(req, checks=(replace(req.checks[0], window_seconds=window),))
+    for key in ("retry", "another"):
+        denied = store.reserve(replace(req, idempotency_key=key))
+        assert denied.verdict == "BLOCK"
+        assert denied.reservation is None and not denied.replayed
+
+    store.record("agent", "spend", -1.0)
+    admitted = store.reserve(req)
+    assert admitted.may_dispatch
+    store.settle(reservation(admitted).id)
+    assert store.get("agent", "spend", window) == cap
+
+
+@pytest.mark.parametrize("window", [None, 60], ids=["lifetime", "finite"])
+def test_exact_admission_live_hold_consumes_last_unit(store, window):
+    cap = float(2**53)
+    store.record("agent", "spend", cap - 1)
+    first = spend("last-unit", 1.0, cap)
+    first = replace(first, checks=(replace(first.checks[0], window_seconds=window),))
+    held = store.reserve(first)
+    assert held.may_dispatch
+    retry = replace(first, idempotency_key="retry")
+    denied = store.reserve(retry)
+    assert denied.verdict == "BLOCK" and denied.reservation is None
+    store.release(reservation(held).id)
+    assert store.reserve(retry).may_dispatch
+
+
+@pytest.mark.parametrize("window", [None, 60], ids=["lifetime", "finite"])
+@pytest.mark.parametrize("sign", [1, -1], ids=["upper", "lower"])
+@pytest.mark.parametrize("settled", [False, True], ids=["holds", "ledger"])
+def test_exact_admission_does_not_round_subtotals(store, window, sign, settled):
+    cap = float(2**53)
+    for i, amount in enumerate((sign * cap, float(sign))):
+        if settled:
+            store.record("agent", "spend", amount)
+        else:
+            unchecked = replace(spend(str(i), amount), checks=())
+            assert store.reserve(unchecked).may_dispatch
+
+    # A zero delta isolates loss in the settled subtotal or signed hold sum.
+    probe = replace(
+        spend("probe", 0.0),
+        checks=(
+            ReservationCheck(
+                "spend",
+                "lte" if sign > 0 else "gte",
+                sign * cap,
+                0.0,
+                "BLOCK",
+                window_seconds=window,
+            ),
+        ),
+    )
+    denied = store.reserve(probe)
+    assert denied.verdict == "BLOCK" and denied.reservation is None
+
+
+@pytest.mark.parametrize("bad", [2**53 + 1, -(2**53 + 1)])
+def test_lossy_integer_target_rejected_without_binding_key(store, bad):
+    req = spend("same-key", 1.0, 10.0)
+    with pytest.raises(ValueError, match="exactly representable"):
+        store.reserve(replace(req, targets=(HoldTarget("spend", bad),), checks=()))
+
+    assert store.get("agent", "spend") == 0
+    accepted = store.reserve(req)
+    assert accepted.may_dispatch and not accepted.replayed
+
+
+@pytest.mark.parametrize("amount", [2**53 + 2, 2**63])
+def test_exact_large_integer_target_counts_live_and_settled(store, amount):
+    req = replace(spend("large"), targets=(HoldTarget("spend", amount),), checks=())
+    accepted = store.reserve(req)
+    assert accepted.may_dispatch
+    probe = replace(
+        spend("probe", 0.0),
+        checks=(ReservationCheck("spend", "lte", amount - 1, 0, "BLOCK"),),
+    )
+    assert store.reserve(probe).verdict == "BLOCK"
+    store.settle(reservation(accepted).id)
+    assert store.get("agent", "spend") == amount
+    assert store.reserve(probe).verdict == "BLOCK"

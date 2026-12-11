@@ -23,7 +23,10 @@ a batch. Stop at the first non-`ALLOW` in configured order.
 | `BLOCK` | Create no hold or binding. A retry is a fresh admission attempt. |
 | `ESCALATE` | Bind the key and create one pending reservation covering all targets. Do not dispatch. |
 
-`get()` reports settled usage only. For admission, add applicable live holds
+`get()` reports settled usage as a float. Admission compares the exact sums of
+the stored binary amounts, not the rounded value returned by `get()`. Integer
+hold amounts and imported JSON balances must be exactly representable as
+binary64; otherwise they are rejected rather than rounded. For admission, add applicable live holds
 and the check's comparison delta. Multiple checks may share one hold.
 For a legacy count rule `current < 10`, compare with delta zero and hold
 one: a current count of nine admits the tenth call.
@@ -46,7 +49,8 @@ record the signed amount once; on release, record nothing.
 
 Use admission time (`reservation.created_at`) for both live holds and
 settled usage. A finite window covers `(now - window, now]`; omit the
-window for a lifetime total. A live hold can leave a short window before
+window for a lifetime total. Lifetime checks count all settled usage and live
+holds even if the system clock moves backward. A live hold can leave a short window before
 its TTL expires. It still counts toward lifetime admission, and settling
 it must not move that usage into a newer window. These windows measure
 usage by admission time, not external completion time.
@@ -74,3 +78,45 @@ calls record two completed actions; neither leaves a live hold.
 
 A PostgreSQL adapter would need one transaction with suitable isolation;
 a Redis adapter could use one atomic Lua script. Neither adapter is provided.
+
+## Selecting a local store
+
+Pass `open_local_state_store(".limenex")` from `limenex.core.stores` as
+the engine's `state_store`. New setups use `state.db`; JSON-only setups
+keep `state.json`. If both exist, SQLite is selected only when its
+migration marker matches the JSON path and contents. An invalid database
+raises an error rather than falling back to JSON. Use a local disk, not a
+network share or sync folder. Atomic admission requires the reservation
+API; separate `get()` and `record()` calls are not atomic.
+
+### Migrate or roll back
+
+Stop writers before migration:
+
+```python
+from limenex.core.stores import migrate_json_to_sqlite
+
+migrate_json_to_sqlite(".limenex/state.json", ".limenex/state.db")
+```
+
+The original stays in place. `state.json.bak` preserves its exact bytes;
+a conflicting backup stops the import. Repeating a completed migration
+does not overwrite later SQLite activity. Imported balances count in full
+from migration time because JSON has no event timestamps.
+
+To roll back before new SQLite activity, stop writers, verify the JSON
+against its backup, and explicitly pass
+`LocalFileStateStore(".limenex/state.json")` from `limenex.core.stores`
+instead of using automatic selection. After new activity, preserve the
+database and its WAL files and reconcile balances, holds, and unknown
+outcomes first. The backup has no later settlements or retry keys; do not
+blindly replay calls against it.
+
+### Limit retained history
+
+`SQLiteStateStore` in `limenex/core/sqlite_store.py` retains settled
+history by default. To bound it, set `retention_seconds` by dimension
+(e.g. `{"spend": 604800}`) and call `sweep_expired()`. Choose at least
+the longest window you need. Pruning keeps lifetime totals and key
+bindings; a window reaching into discarded history raises, even after
+reopening with a longer retention setting.

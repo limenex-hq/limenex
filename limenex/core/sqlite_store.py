@@ -1,0 +1,611 @@
+"""SQLite-backed reservations and settled usage for local, shared state."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from fractions import Fraction
+from pathlib import Path
+from uuid import uuid4
+
+from .policy import (
+    HoldTarget,
+    IdempotencyConflictError,
+    Reservation,
+    ReservationCheck,
+    ReservationDecision,
+    ReservationRequest,
+    ReservationTransitionError,
+)
+
+__all__ = ["SQLiteStateStore"]
+
+_APPLICATION_ID = 0x4C4D4E58  # LMNX
+_VERSION = 2
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_SECOND = 1_000_000
+
+_SCHEMA = (
+    """
+    CREATE TABLE reservations (
+        id TEXT PRIMARY KEY NOT NULL,
+        idem_key TEXT NOT NULL UNIQUE,
+        agent TEXT NOT NULL,
+        identity BLOB NOT NULL,
+        verdict TEXT NOT NULL CHECK (verdict IN ('ALLOW', 'ESCALATE')),
+        trigger_idx INTEGER,
+        created INTEGER NOT NULL,
+        expires INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (
+            status IN ('active','pending','settled','released','unknown','expired')
+        )
+    )
+    """,
+    """
+    CREATE TABLE targets (
+        rid TEXT NOT NULL REFERENCES reservations(id),
+        ordinal INTEGER NOT NULL,
+        dimension TEXT NOT NULL,
+        amount REAL NOT NULL,
+        PRIMARY KEY (rid, dimension),
+        UNIQUE (rid, ordinal)
+    )
+    """,
+    """
+    CREATE TABLE events (
+        seq INTEGER PRIMARY KEY,
+        rid TEXT NOT NULL REFERENCES reservations(id),
+        agent TEXT NOT NULL,
+        dimension TEXT NOT NULL,
+        amount REAL NOT NULL,
+        kind TEXT NOT NULL CHECK (
+            kind IN ('reservation','settled','released','unknown','expired')
+        ),
+        usage_at INTEGER NOT NULL,
+        logged_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE rollups (
+        agent TEXT NOT NULL,
+        dimension TEXT NOT NULL,
+        units TEXT NOT NULL,
+        PRIMARY KEY (agent, dimension)
+    )
+    """,
+    """
+    CREATE TABLE cutoffs (
+        dimension TEXT PRIMARY KEY NOT NULL,
+        through_us INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE migrations (
+        source TEXT PRIMARY KEY NOT NULL,
+        digest TEXT NOT NULL,
+        imported_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX events_usage ON events(agent, dimension, kind, usage_at)",
+    "CREATE INDEX reservations_live ON reservations(agent, status, created)",
+    "CREATE INDEX reservations_expiry ON reservations(status, expires)",
+)
+
+
+# Every finite SQLite REAL is an integer multiple of 2**-1074.
+# Hex TEXT carries those integers without SQLite's 64-bit INTEGER limit.
+_UNIT_DENOMINATOR = 1 << 1074
+
+
+def _units(amount: float) -> int:
+    numerator, denominator = amount.as_integer_ratio()
+    return numerator << (1075 - denominator.bit_length())
+
+
+class _ExactSum:
+    def __init__(self) -> None:
+        self.units = 0
+
+    def step(self, amount: float) -> None:
+        self.units += _units(amount)
+
+    def finalize(self) -> str:
+        return hex(self.units)
+
+
+def _add_units(left: str, right: str) -> str:
+    return hex(int(left, 16) + int(right, 16))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _micros(value: datetime) -> int:
+    if value.utcoffset() is None:
+        raise ValueError("The store clock must return a timezone-aware datetime.")
+    delta = value.astimezone(timezone.utc) - _EPOCH
+    return (delta.days * 86400 + delta.seconds) * _SECOND + delta.microseconds
+
+
+def _datetime(value: int) -> datetime:
+    return _EPOCH + timedelta(microseconds=value)
+
+
+def _duration(value: int) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError("Window and retention durations must be positive integers.")
+    return value
+
+
+def _identity(request: ReservationRequest) -> bytes:
+    # Integers and equal floats (including signed zero) have the same identity.
+    def amount_key(amount: float) -> tuple[int, int]:
+        return amount.as_integer_ratio()
+
+    targets = sorted((t.dimension, amount_key(t.amount)) for t in request.targets)
+    windows = sorted({(c.dimension, c.window_seconds or 0) for c in request.checks})
+    return json.dumps(
+        [
+            request.skill_id,
+            request.agent_id,
+            request.argument_identity.hex(),
+            targets,
+            windows,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+
+
+class SQLiteStateStore:
+    """Atomic state store for processes sharing a database on local disk.
+
+    retention_seconds maps dimensions to retained history lengths. Without
+    an explicit entry, sweep_expired() does not prune that dimension.
+    clock, when supplied, must return an aware datetime.
+    """
+
+    def __init__(
+        self,
+        path: str | Path = ".limenex/state.db",
+        *,
+        clock: Callable[[], datetime] = _utcnow,
+        retention_seconds: Mapping[str, int] | None = None,
+    ) -> None:
+        self._path = Path(path).absolute()
+        self._clock = clock
+        self._retention = {
+            key: _duration(value) for key, value in (retention_seconds or {}).items()
+        }
+        self._uri = self._path.as_uri() + "?mode=rw"
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        if not os.path.lexists(self._path):
+            self._publish_new()
+
+        with self._connection() as db:
+            self._validate(db)
+            mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+            if mode != "wal":
+                raise sqlite3.DatabaseError(
+                    f"Expected a WAL-mode Limenex database: {self._path}"
+                )
+
+    def _publish_new(self) -> None:
+        fd, name = tempfile.mkstemp(
+            dir=self._path.parent, prefix=".limenex-init-", suffix=".db"
+        )
+        os.close(fd)
+        try:
+            db = sqlite3.connect(name, isolation_level=None)
+            try:
+                # The private DB has no other openers. Close its last connection
+                # before publication so the main file is self-contained.
+                if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                    raise sqlite3.DatabaseError("Could not enable SQLite WAL mode.")
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
+                db.execute(f"PRAGMA user_version={_VERSION}")
+                db.commit()
+                if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise sqlite3.DatabaseError("Private database checkpoint failed.")
+            finally:
+                db.close()
+
+            # Unlike replace(), link() never overwrites a competing winner.
+            try:
+                os.link(name, self._path)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise OSError(
+                    f"Cannot safely publish a new database at {self._path}: {exc}"
+                ) from exc
+        finally:
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                Path(name + suffix).unlink(missing_ok=True)
+
+    @staticmethod
+    def _validate(db: sqlite3.Connection) -> None:
+        app_id = db.execute("PRAGMA application_id").fetchone()[0]
+        if app_id != _APPLICATION_ID:
+            raise sqlite3.DatabaseError("Not a recognized Limenex state database.")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != _VERSION:
+            raise sqlite3.DatabaseError(
+                f"Unsupported Limenex schema version {version}."
+            )
+
+        # Compare our own versioned DDL, including constraints and indexes.
+        expected = {" ".join(s.split()) for s in _SCHEMA}
+        actual = {
+            " ".join(row[0].split())
+            for row in db.execute(
+                "SELECT sql FROM sqlite_master "
+                "WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
+            )
+        }
+        if actual != expected:
+            raise sqlite3.DatabaseError("Invalid Limenex state database schema.")
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self._uri, uri=True, timeout=5.0, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.create_aggregate("exact_units", 1, _ExactSum)
+            db.create_function("add_units", 2, _add_units)
+            db.execute("PRAGMA foreign_keys=ON")
+            # FULL prioritizes durability of an acknowledged reservation.
+            db.execute("PRAGMA synchronous=FULL")
+            yield db
+        finally:
+            db.close()
+
+    @contextmanager
+    def _transaction(self, *, write: bool) -> Iterator[sqlite3.Connection]:
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
+    def _now(self) -> int:
+        return _micros(self._clock())
+
+    @staticmethod
+    def _events(db: sqlite3.Connection, rid: str, kind: str, logged_at: int) -> None:
+        db.execute(
+            """
+            INSERT INTO events(rid, agent, dimension, amount, kind, usage_at, logged_at)
+            SELECT r.id, r.agent, t.dimension, t.amount, ?, r.created, ?
+            FROM reservations r JOIN targets t ON t.rid=r.id WHERE r.id=?
+            """,
+            (kind, logged_at, rid),
+        )
+
+    @classmethod
+    def _expire(cls, db: sqlite3.Connection, now: int) -> int:
+        due = db.execute(
+            "SELECT id, status FROM reservations "
+            "WHERE status IN ('active','pending') AND expires<=?",
+            (now,),
+        ).fetchall()
+        for row in due:
+            status = "unknown" if row["status"] == "active" else "expired"
+            cls._events(db, row["id"], status, now)
+            db.execute(
+                "UPDATE reservations SET status=? WHERE id=?", (status, row["id"])
+            )
+        return len(due)
+
+    @staticmethod
+    def _lower(
+        db: sqlite3.Connection, dimension: str, now: int, window: int | None
+    ) -> int | None:
+        if window is None:
+            return None
+        lower = now - _duration(window) * _SECOND
+        row = db.execute(
+            "SELECT through_us FROM cutoffs WHERE dimension=?", (dimension,)
+        ).fetchone()
+        if row is not None and lower < row[0]:
+            raise ValueError(
+                f"Requested window includes pruned history for {dimension!r}."
+            )
+        return lower
+
+    @staticmethod
+    def _settled_units(
+        db: sqlite3.Connection, agent: str, dimension: str, now: int, lower: int | None
+    ) -> int:
+        sql = (
+            "SELECT exact_units(amount) FROM events "
+            "WHERE agent=? AND dimension=? AND kind='settled'"
+        )
+        if lower is not None:
+            row = db.execute(
+                sql + " AND usage_at>? AND usage_at<=?", (agent, dimension, lower, now)
+            ).fetchone()
+            return int(row[0] or "0", 16)
+
+        rollup = db.execute(
+            "SELECT units FROM rollups WHERE agent=? AND dimension=?",
+            (agent, dimension),
+        ).fetchone()
+        retained = db.execute(sql, (agent, dimension)).fetchone()
+        return (int(rollup[0], 16) if rollup else 0) + int(retained[0] or "0", 16)
+
+    def get(
+        self, agent_id: str, dimension: str, window_seconds: int | None = None
+    ) -> float:
+        with self._transaction(write=False) as db:
+            now = self._now()
+            lower = self._lower(db, dimension, now, window_seconds)
+            units = self._settled_units(db, agent_id, dimension, now, lower)
+            return float(Fraction(units, _UNIT_DENOMINATOR))
+
+    def _passes(
+        self, db: sqlite3.Connection, agent: str, check: ReservationCheck, now: int
+    ) -> bool:
+        lower = self._lower(db, check.dimension, now, check.window_seconds)
+        base = self._settled_units(db, agent, check.dimension, now, lower)
+        base += _units(check.comparison_delta)
+        sql = (
+            "SELECT exact_units(MIN(t.amount,0.0)), exact_units(MAX(t.amount,0.0)) "
+            "FROM reservations r JOIN targets t ON r.id=t.rid "
+            "WHERE r.agent=? AND t.dimension=? AND r.status IN ('active','pending')"
+        )
+        if lower is None:
+            neg, pos = db.execute(sql, (agent, check.dimension)).fetchone()
+        else:
+            neg, pos = db.execute(
+                sql + " AND r.created>? AND r.created<=?",
+                (agent, check.dimension, lower, now),
+            ).fetchone()
+        lo = base + int(neg or "0", 16)
+        hi = base + int(pos or "0", 16)
+        threshold = _units(check.threshold)
+        match check.operator:
+            case "lt":
+                return hi < threshold
+            case "lte":
+                return hi <= threshold
+            case "gt":
+                return lo > threshold
+            case "gte":
+                return lo >= threshold
+            case "eq":
+                return lo == hi == threshold
+            case "neq":
+                return hi < threshold or threshold < lo
+            case _:
+                raise ValueError(f"Unsupported operator: {check.operator}")
+
+    @staticmethod
+    def _decision(
+        db: sqlite3.Connection, rid: str, *, replayed: bool
+    ) -> ReservationDecision:
+        r = db.execute("SELECT * FROM reservations WHERE id=?", (rid,)).fetchone()
+        targets = tuple(
+            HoldTarget(row[0], row[1])
+            for row in db.execute(
+                "SELECT dimension, amount FROM targets WHERE rid=? ORDER BY ordinal",
+                (rid,),
+            )
+        )
+        reservation = Reservation(
+            rid,
+            r["idem_key"],
+            r["agent"],
+            targets,
+            _datetime(r["created"]),
+            _datetime(r["expires"]),
+            r["status"],
+        )
+        return ReservationDecision(
+            r["verdict"], reservation, r["trigger_idx"], replayed
+        )
+
+    def reserve(self, request: ReservationRequest) -> ReservationDecision:
+        if len(request.targets) != 1:
+            raise ValueError("reserve requires exactly one target")
+        return self.reserve_many(request)
+
+    def reserve_many(self, request: ReservationRequest) -> ReservationDecision:
+        with self._transaction(write=True) as db:
+            return self._admit(db, request, self._now())
+
+    def _admit(
+        self, db: sqlite3.Connection, request: ReservationRequest, now: int
+    ) -> ReservationDecision:
+        identity = _identity(request)
+        prior = db.execute(
+            "SELECT id, identity FROM reservations WHERE idem_key=?",
+            (request.idempotency_key,),
+        ).fetchone()
+        if prior is not None and prior["identity"] != identity:
+            raise IdempotencyConflictError(request.idempotency_key)
+        self._expire(db, now)
+        if prior is not None:
+            return self._decision(db, prior["id"], replayed=True)
+
+        verdict, trigger = "ALLOW", None
+        for index, check in enumerate(request.checks):
+            if not self._passes(db, request.agent_id, check, now):
+                verdict, trigger = check.breach_verdict, index
+                break
+        if verdict == "BLOCK":
+            return ReservationDecision("BLOCK", None, trigger)
+
+        pending = verdict == "ESCALATE"
+        ttl = request.pending_ttl_seconds if pending else request.execution_ttl_seconds
+        rid = uuid4().hex
+        db.execute(
+            "INSERT INTO reservations "
+            "(id,idem_key,agent,identity,verdict,trigger_idx,created,expires,status) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                rid,
+                request.idempotency_key,
+                request.agent_id,
+                identity,
+                verdict,
+                trigger,
+                now,
+                now + ttl * _SECOND,
+                "pending" if pending else "active",
+            ),
+        )
+        db.executemany(
+            "INSERT INTO targets(rid,ordinal,dimension,amount) VALUES (?,?,?,?)",
+            (
+                (rid, i, t.dimension, float(t.amount))
+                for i, t in enumerate(request.targets)
+            ),
+        )
+        self._events(db, rid, "reservation", now)
+        return self._decision(db, rid, replayed=False)
+
+    def _transition(self, rid: str, target: str) -> None:
+        error = None
+        with self._transaction(write=True) as db:
+            now = self._now()
+            self._expire(db, now)
+            row = db.execute(
+                "SELECT status FROM reservations WHERE id=?", (rid,)
+            ).fetchone()
+            if row is None:
+                error = f"Unknown reservation: {rid}"
+            elif row[0] != target:
+                allowed = ("active",) if target == "settled" else ("active", "pending")
+                if row[0] not in allowed:
+                    error = f"Cannot mark {rid} {target} from {row[0]}."
+                else:
+                    self._events(db, rid, target, now)
+                    db.execute(
+                        "UPDATE reservations SET status=? WHERE id=?", (target, rid)
+                    )
+        # Expiry discovered above is durable even when this operation is rejected.
+        if error is not None:
+            raise ReservationTransitionError(error)
+
+    def settle(self, reservation_id: str) -> None:
+        self._transition(reservation_id, "settled")
+
+    def release(self, reservation_id: str) -> None:
+        self._transition(reservation_id, "released")
+
+    def record(self, agent_id: str, dimension: str, value: float) -> None:
+        request = ReservationRequest(
+            uuid4().hex, "record", agent_id, b"", (HoldTarget(dimension, value),), ()
+        )
+        with self._transaction(write=True) as db:
+            now = self._now()
+            decision = self._admit(db, request, now)
+            if not decision.may_dispatch or decision.reservation is None:
+                raise RuntimeError("Internal record key was not freshly admitted.")
+            rid = decision.reservation.id
+            self._events(db, rid, "settled", now)
+            db.execute("UPDATE reservations SET status='settled' WHERE id=?", (rid,))
+
+    def _matches_migration(self, source: str, digest: str) -> bool:
+        with self._transaction(write=False) as db:
+            row = db.execute(
+                "SELECT digest FROM migrations WHERE source=?", (source,)
+            ).fetchone()
+            return row is not None and row[0] == digest
+
+    def _import_snapshot(
+        self, source: str, digest: str, balances: dict[str, dict[str, float]]
+    ) -> None:
+        with self._transaction(write=True) as db:
+            prior = db.execute("SELECT source, digest FROM migrations").fetchall()
+            if prior:
+                if len(prior) == 1 and tuple(prior[0]) == (source, digest):
+                    return
+                raise ValueError("Database already has a different migration source.")
+
+            # A zero balance does not mean unused: released keys still bind.
+            if db.execute("""
+                SELECT EXISTS(SELECT 1 FROM reservations)
+                    OR EXISTS(SELECT 1 FROM targets)
+                    OR EXISTS(SELECT 1 FROM events)
+                    OR EXISTS(SELECT 1 FROM rollups)
+                    OR EXISTS(SELECT 1 FROM cutoffs)
+                """).fetchone()[0]:
+                raise ValueError("Migration requires an unused destination database.")
+
+            now = self._now()
+            for dimension, agents in balances.items():
+                for agent, amount in agents.items():
+                    request = ReservationRequest(
+                        uuid4().hex,
+                        "migration",
+                        agent,
+                        b"",
+                        (HoldTarget(dimension, amount),),
+                        (),
+                    )
+                    decision = self._admit(db, request, now)
+                    if not decision.may_dispatch or decision.reservation is None:
+                        raise RuntimeError("Migration key was not freshly admitted.")
+                    rid = decision.reservation.id
+                    self._events(db, rid, "settled", now)
+                    db.execute(
+                        "UPDATE reservations SET status='settled' WHERE id=?", (rid,)
+                    )
+
+            db.execute(
+                "INSERT INTO migrations(source,digest,imported_at) VALUES (?,?,?)",
+                (source, digest, now),
+            )
+
+    def sweep_expired(self) -> int:
+        """Expire due reservations, prune configured dimensions, return expiry count."""
+        with self._transaction(write=True) as db:
+            now = self._now()
+            expired = self._expire(db, now)
+            for dimension, seconds in self._retention.items():
+                boundary = now - seconds * _SECOND
+                last = db.execute(
+                    "SELECT MAX(usage_at) FROM events "
+                    "WHERE dimension=? AND kind='settled' AND usage_at<=?",
+                    (dimension, boundary),
+                ).fetchone()[0]
+                if last is None:
+                    continue
+                db.execute(
+                    """
+                    INSERT INTO rollups(agent, dimension, units)
+                    SELECT agent, dimension, exact_units(amount) FROM events
+                    WHERE dimension=? AND kind='settled' AND usage_at<=?
+                    GROUP BY agent, dimension
+                    ON CONFLICT(agent, dimension)
+                    DO UPDATE SET units=add_units(rollups.units,excluded.units)
+                    """,
+                    (dimension, last),
+                )
+                db.execute(
+                    "DELETE FROM events WHERE dimension=? "
+                    "AND kind='settled' AND usage_at<=?",
+                    (dimension, last),
+                )
+                db.execute(
+                    "INSERT INTO cutoffs(dimension,through_us) VALUES (?,?) "
+                    "ON CONFLICT(dimension) DO UPDATE SET "
+                    "through_us=MAX(cutoffs.through_us,excluded.through_us)",
+                    (dimension, last),
+                )
+            return expired

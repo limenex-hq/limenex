@@ -511,6 +511,23 @@ class ReservationTransitionError(ValueError):
     """The reservation does not exist or cannot make the requested transition."""
 
 
+def _as_ledger_amount(value: float) -> float:
+    """Return a finite binary64 ledger amount without rounding an integer input."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Ledger amounts must be finite numbers.")
+    try:
+        amount = float(value)
+    except OverflowError as exc:
+        raise ValueError("Ledger amount is outside the finite binary64 range.") from exc
+    if not math.isfinite(amount):
+        raise ValueError("Ledger amounts must be finite.")
+    if isinstance(value, int) and int(amount) != value:
+        raise ValueError(
+            "Integer ledger amount is not exactly representable as binary64."
+        )
+    return amount
+
+
 @dataclass(frozen=True)
 class HoldTarget:
     """Signed ledger increment; live holds may settle or release independently."""
@@ -562,8 +579,7 @@ class ReservationRequest:
                 raise ValueError(
                     "Hold targets must have distinct, non-empty dimensions."
                 )
-            if not math.isfinite(target.amount):
-                raise ValueError("Hold amounts must be finite.")
+            _as_ledger_amount(target.amount)
             dimensions.add(target.dimension)
 
         for check in self.checks:
