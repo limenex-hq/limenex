@@ -934,3 +934,507 @@ async def test_web_post_executor_not_in_engine_kwargs() -> None:
     assert "executor" not in engine.captured_kwargs[0]
     assert "url" not in engine.captured_kwargs[0]
     assert "destination" in engine.captured_kwargs[0]
+
+
+@pytest.mark.parametrize(
+    "factory,skill,selector,params",
+    [
+        (make_charge, "finance.charge", "provider", {"amount": 2, "currency": "USD"}),
+        (make_spend, "finance.spend", "service", {"amount_usd": 2}),
+        (make_send, "comms.send", "channel", {"recipient": "alice", "text": "hi"}),
+        (make_post, "web.post", "destination", {"payload": {"message": "hi"}}),
+    ],
+)
+def test_registry_execution_and_replay(tmp_path, factory, skill, selector, params):
+    import asyncio
+
+    from limenex.core.engine import ConfirmedNonExecution
+    from limenex.core.policy import IdempotencyConflictError, ReservationCheck
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    policy = DeterministicPolicy("calls", "lte", 10, breach_verdict="BLOCK")
+    engine = PolicyEngine(InMemoryPolicyStore({skill: PolicyConfig([policy])}), store)
+    calls = []
+    original = ValueError("provider confirmed rejection")
+
+    class Registry(dict):
+        def __contains__(self, value):
+            if locked:
+                pytest.fail("Registry accessed on replay")
+            return super().__contains__(value)
+
+        def __getitem__(self, value):
+            if locked:
+                pytest.fail("Registry accessed on replay")
+            return super().__getitem__(value)
+
+    def executor(**kw):
+        assert kw == params
+        assert store.get("agent", "calls") == 0
+        assert store.inspect_checks(
+            "agent", (ReservationCheck("calls", "lte", 0, 0, "BLOCK"),)
+        ) == (False,)
+        calls.append(kw)
+        if len(calls) == 1:
+            raise ConfirmedNonExecution() from original
+        return "ok"
+
+    registry = Registry()
+    locked = False
+    action = factory(engine, registry)
+    args = dict(agent_id="agent", **{selector: "backend"}, **params)
+
+    async def exercise():
+        nonlocal locked
+        with engine.idempotency_key("job"):
+            with pytest.raises(UnregisteredExecutorError):
+                await action(**args)
+        registry["backend"] = executor
+        with engine.idempotency_key("failed"):
+            with pytest.raises(ValueError) as err:
+                await action(**args)
+            assert err.value is original
+            assert (await action(**args)).reservation_status == "released"
+        with engine.idempotency_key("job"):
+            assert await action(**args) == "ok"
+            registry.clear()
+            locked = True
+            replay = await action(**args)
+            assert replay.replayed and replay.reservation_status == "settled"
+            with pytest.raises(IdempotencyConflictError):
+                await action(**{**args, selector: "unknown"})
+        assert len(calls) == 2 and store.get("agent", "calls") == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "factory,skill",
+    [
+        (make_delete, "filesystem.delete"),
+        (make_write, "filesystem.write"),
+        (make_move, "filesystem.move"),
+    ],
+)
+def test_filesystem_confirmed_nonexecution_releases(tmp_path, factory, skill):
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    policy = DeterministicPolicy("calls", "lt", 1, breach_verdict="BLOCK")
+    engine = PolicyEngine(InMemoryPolicyStore({skill: PolicyConfig([policy])}), store)
+    action = factory(engine)
+    missing = str(tmp_path / "absent" / "file")
+    args = (missing,) if factory is make_delete else (missing, str(tmp_path / "target"))
+    with engine.idempotency_key("job"):
+        with pytest.raises(FileNotFoundError):
+            action("agent", *args)
+        replay = action("agent", *args)
+        assert replay.replayed and replay.reservation_status == "released"
+    assert store.get("agent", "calls") == 0
+
+
+def test_dispatched_timeout_holds_until_unknown(tmp_path):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    now = datetime.now(timezone.utc)
+    store = SQLiteStateStore(tmp_path / "state.db", clock=lambda: now)
+    policy = DeterministicPolicy("calls", "lt", 1, breach_verdict="BLOCK")
+    engine = PolicyEngine(
+        InMemoryPolicyStore({"finance.charge": PolicyConfig([policy])}), store
+    )
+    calls = []
+
+    async def executor(**kw):
+        calls.append(kw)
+        raise TimeoutError("response lost")
+
+    charge = make_charge(engine, {"provider": executor})
+
+    async def exercise():
+        nonlocal now
+        with engine.idempotency_key("request"):
+            with pytest.raises(TimeoutError):
+                await charge("agent", "provider", 1, "USD")
+            active = await charge("agent", "provider", 1, "USD")
+            assert active.reservation_status == "active"
+            now += timedelta(minutes=5)
+            unknown = await charge("agent", "provider", 1, "USD")
+            assert unknown.reservation_status == "unknown"
+            assert unknown.reservation_id == active.reservation_id
+        assert len(calls) == 1
+
+    asyncio.run(exercise())
+
+
+def test_concurrent_retry_and_nested_key_isolation(tmp_path):
+    import asyncio
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    config = PolicyConfig(
+        [DeterministicPolicy("calls", "lt", 10, breach_verdict="BLOCK")]
+    )
+    engine = PolicyEngine(
+        InMemoryPolicyStore({"outer": config, "inner": config}), store
+    )
+
+    async def exercise():
+        entered, finish = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        @engine.governed("inner")
+        async def inner(agent_id):
+            calls.append("inner")
+
+        @engine.governed("outer")
+        async def outer(agent_id):
+            calls.append("outer")
+            await inner(agent_id)
+            entered.set()
+            await finish.wait()
+            return 7
+
+        async def attempt():
+            with engine.idempotency_key("stable"):
+                return await outer("agent")
+
+        task = asyncio.create_task(attempt())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            replay = await attempt()
+            assert replay.replayed and replay.reservation_status == "active"
+        finally:
+            finish.set()
+            assert await task == 7
+        assert (await attempt()).reservation_status == "settled"
+        assert calls == ["outer", "inner"] and store.get("agent", "calls") == 2
+
+    asyncio.run(exercise())
+
+
+def test_charge_precision_rejection_leaves_key_unbound(tmp_path):
+    import asyncio
+
+    from limenex.core.engine import LimenexConfigError
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    cap = DeterministicPolicy("usage", "lte", 2**54, "amount", "BLOCK")
+    engine = PolicyEngine(
+        InMemoryPolicyStore({"finance.charge": PolicyConfig([cap])}), store
+    )
+    calls = []
+    charge = make_charge(engine, {"provider": lambda **kw: calls.append(kw["amount"])})
+
+    async def exercise():
+        with engine.idempotency_key("job"):
+            with pytest.raises(LimenexConfigError, match="exactly representable"):
+                await charge("agent", "provider", 2**53 + 1, "USD")
+            assert calls == []
+            await charge("agent", "provider", 2**53, "USD")
+        assert calls == [2**53] and store.get("agent", "usage") == 2**53
+
+    asyncio.run(exercise())
+
+
+def test_settlement_error_does_not_repeat_successful_executor(tmp_path, monkeypatch):
+    import asyncio
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    store = SQLiteStateStore(tmp_path / "state.db")
+    cap = DeterministicPolicy("calls", "lt", 1, breach_verdict="BLOCK")
+    engine = PolicyEngine(
+        InMemoryPolicyStore({"finance.charge": PolicyConfig([cap])}), store
+    )
+    calls = []
+    charge = make_charge(engine, {"provider": lambda **kw: calls.append(kw)})
+
+    def fail(reservation_id):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(store, "settle", fail)
+
+    async def exercise():
+        with engine.idempotency_key("job"):
+            with pytest.raises(RuntimeError, match="Could not settle") as caught:
+                await charge("agent", "provider", 2, "USD")
+            replay = await charge("agent", "provider", 2, "USD")
+        assert replay.reservation_status == "active"
+        assert replay.reservation_id in str(caught.value) and len(calls) == 1
+
+    asyncio.run(exercise())
+
+
+def test_stateless_pending_expiry_preserves_key_without_usage(tmp_path):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    now = datetime.now(timezone.utc)
+    path = tmp_path / "state.db"
+    cap = DeterministicPolicy("amount", "lte", 0, "amount", "ESCALATE", stateful=False)
+    policies = InMemoryPolicyStore({"finance.charge": PolicyConfig([cap])})
+    calls = []
+
+    async def exercise():
+        nonlocal now
+        for status in ("pending", "expired"):
+            store = SQLiteStateStore(path, clock=lambda: now)
+            engine = PolicyEngine(policies, store)
+            charge = make_charge(engine, {"provider": lambda **kw: calls.append(kw)})
+            with (
+                engine.idempotency_key("job"),
+                pytest.raises(EscalationRequired) as caught,
+            ):
+                await charge("agent", "provider", 1, "USD")
+            result = caught.value.result
+            assert (
+                result.reservation_status == status and result.idempotency_key == "job"
+            )
+            if status == "pending":
+                rid = result.reservation_id
+                assert not result.replayed
+            else:
+                assert result.replayed and result.reservation_id == rid
+            assert store.get("agent", "amount") == 0 and not calls
+            now += timedelta(days=1)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("generic", [False, True])
+def test_approved_nested_arguments_are_the_ones_dispatched(tmp_path, generic):
+    import asyncio
+
+    from limenex.core.policy import IdempotencyConflictError, SemanticPolicy
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    async def exercise():
+        entered, resume = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        async def evaluator(intent, rule):
+            assert "original" in intent
+            entered.set()
+            await resume.wait()
+            return "ALLOW"
+
+        engine = PolicyEngine(
+            InMemoryPolicyStore(
+                {"web.post": PolicyConfig([SemanticPolicy("inspect")])}
+            ),
+            SQLiteStateStore(tmp_path / "state.db"),
+            evaluator,
+        )
+        if generic:
+
+            @engine.governed("web.post")
+            async def post(agent_id, /, destination, *, payload):
+                sent.append(payload["items"][0])
+
+        else:
+            post = make_post(
+                engine, {"service": lambda payload: sent.append(payload["items"][0])}
+            )
+        payload = {"items": ["original"]}
+        with engine.idempotency_key("job"):
+            task = asyncio.create_task(post("agent", "service", payload=payload))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                payload["items"][0] = "changed"
+            finally:
+                resume.set()
+                await task
+            assert sent == ["original"]
+            assert (
+                await post("agent", "service", payload={"items": ["original"]})
+            ).replayed
+            with pytest.raises(IdempotencyConflictError):
+                await post("agent", "service", payload=payload)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+def test_surrogate_pair_cannot_replay_scalar(tmp_path, as_key):
+    import asyncio
+
+    from limenex.core.engine import LimenexConfigError
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    config = PolicyConfig(
+        [DeterministicPolicy("usage", "lt", 10, breach_verdict="BLOCK")]
+    )
+    engine = PolicyEngine(
+        InMemoryPolicyStore({"web.post": config}), SQLiteStateStore(tmp_path / "db")
+    )
+    calls = []
+    post = make_post(engine, {"service": lambda payload: calls.append(payload)})
+    scalar, pair = "\U0001f600", "\ud83d\ude00"
+
+    def data(text):
+        return {text: 1} if as_key else {"items": [text]}
+
+    async def exercise():
+        with engine.idempotency_key("job"):
+            await post("agent", "service", data(scalar))
+            with pytest.raises(LimenexConfigError, match="Surrogate"):
+                await post("agent", "service", data(pair))
+            assert (await post("agent", "service", data(scalar))).replayed
+        assert calls == [data(scalar)]
+
+    asyncio.run(exercise())
+
+
+def test_same_key_conflict_resolved_at_final_admission(tmp_path):
+    import asyncio
+    import sqlite3
+
+    from limenex.core.policy import SemanticPolicy
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    async def exercise():
+        path = tmp_path / "db"
+        gate = asyncio.Event()
+        arrivals, calls = [], []
+
+        async def evaluate(*args):
+            arrivals.append(1)
+            if len(arrivals) == 2:
+                gate.set()
+            await asyncio.wait_for(gate.wait(), 2)
+            return "ALLOW"
+
+        config = PolicyConfig(
+            [
+                SemanticPolicy("inspect"),
+                DeterministicPolicy("calls", "lt", 2, breach_verdict="BLOCK"),
+            ]
+        )
+        engine = PolicyEngine(
+            InMemoryPolicyStore({"web.post": config}), SQLiteStateStore(path), evaluate
+        )
+        post = make_post(engine, {"service": lambda payload: calls.append(payload)})
+
+        async def attempt():
+            with engine.idempotency_key("job"):
+                return await post("agent", "service", {})
+
+        results = await asyncio.gather(attempt(), attempt())
+        assert len(arrivals) == 2 and calls == [{}]
+        (replay,) = [r for r in results if r is not None]
+        assert replay.replayed and not replay.may_dispatch
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT id,status FROM reservations").fetchall() == [
+                (replay.reservation_id, "settled")
+            ]
+            assert db.execute(
+                "SELECT count(*) FROM events WHERE kind='settled'"
+            ).fetchone() == (1,)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("operation", ["write", "delete", "move"])
+def test_filesystem_effect_occurs_during_live_hold(tmp_path, monkeypatch, operation):
+    import shutil
+    import sqlite3
+    from pathlib import Path
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    path, source, dest = tmp_path / "db", tmp_path / "source", tmp_path / "dest"
+    source.write_text("old")
+    config = PolicyConfig(
+        [DeterministicPolicy("calls", "lt", 1, breach_verdict="BLOCK")]
+    )
+    engine = PolicyEngine(
+        InMemoryPolicyStore({f"filesystem.{operation}": config}), SQLiteStateStore(path)
+    )
+    factory, owner, name, args = {
+        "delete": (make_delete, Path, "unlink", (str(source),)),
+        "write": (make_write, Path, "open", (str(source), "new")),
+        "move": (make_move, shutil, "move", (str(source), str(dest))),
+    }[operation]
+    actual = getattr(owner, name)
+    seen = []
+
+    def observe(*a, **kw):
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT status FROM reservations").fetchall() == [
+                ("active",)
+            ]
+            assert db.execute("SELECT kind FROM events").fetchall() == [
+                ("reservation",)
+            ]
+        seen.append(1)
+        return actual(*a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(owner, name, observe)
+        factory(engine)("agent", *args)
+    assert seen == [1]
+    if operation == "write":
+        assert source.read_text() == "new"
+    else:
+        assert not source.exists()
+        if operation == "move":
+            assert dest.read_text() == "old"
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT status FROM reservations").fetchall() == [
+            ("settled",)
+        ]
+        assert db.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='settled'"
+        ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_audit_mutation_cannot_change_charge_outcome(tmp_path, blocked):
+    import asyncio
+    import sqlite3
+
+    from limenex.core.sqlite_store import SQLiteStateStore
+
+    observed = []
+    calls = []
+
+    class RedactingLogger:
+        def log(self, result, arguments):
+            observed.append((result.verdict, result.reservation_id))
+            result.reservation_id = "redacted"
+            result.verdict = "ALLOW"
+            result.may_dispatch = True
+            arguments["amount"] = 999
+
+    path = tmp_path / "state.db"
+    cap = DeterministicPolicy("usage", "lte", 0 if blocked else 5, "amount", "BLOCK")
+    engine = PolicyEngine(
+        InMemoryPolicyStore({"finance.charge": PolicyConfig([cap])}),
+        SQLiteStateStore(path),
+        audit_logger=RedactingLogger(),
+    )
+    charge = make_charge(engine, {"provider": lambda **kw: calls.append(kw["amount"])})
+    if blocked:
+        with pytest.raises(BlockedError) as caught:
+            asyncio.run(charge("agent", "provider", 5, "USD"))
+        assert caught.value.result.verdict == "BLOCK"
+        assert observed == [("BLOCK", None)] and calls == []
+    else:
+        asyncio.run(charge("agent", "provider", 5, "USD"))
+        assert len(observed) == 1 and observed[0][0] == "ALLOW" and calls == [5]
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT id, status FROM reservations").fetchall() == (
+            [] if blocked else [(observed[0][1], "settled")]
+        )
+        assert db.execute(
+            "SELECT rid, amount FROM events WHERE kind='settled'"
+        ).fetchall() == ([] if blocked else [(observed[0][1], 5)])

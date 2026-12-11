@@ -26,11 +26,11 @@ from .policy import (
 __all__ = ["SQLiteStateStore"]
 
 _APPLICATION_ID = 0x4C4D4E58  # LMNX
-_VERSION = 2
+_VERSION = 3
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SECOND = 1_000_000
 
-_SCHEMA = (
+_SCHEMA_V2 = (
     """
     CREATE TABLE reservations (
         id TEXT PRIMARY KEY NOT NULL,
@@ -100,6 +100,15 @@ _SCHEMA = (
 # Every finite SQLite REAL is an integer multiple of 2**-1074.
 # Hex TEXT carries those integers without SQLite's 64-bit INTEGER limit.
 _UNIT_DENOMINATOR = 1 << 1074
+
+
+_ADDITIONS = (
+    "CREATE TABLE admission_triggers (rid TEXT PRIMARY KEY NOT NULL "
+    "REFERENCES reservations(id), policy TEXT NOT NULL)",
+    "CREATE TABLE unknown_outcomes (rid TEXT PRIMARY KEY NOT NULL "
+    "REFERENCES reservations(id), logged_at INTEGER NOT NULL)",
+)
+_SCHEMA = _SCHEMA_V2 + _ADDITIONS
 
 
 def _units(amount: float) -> int:
@@ -189,12 +198,19 @@ class SQLiteStateStore:
             self._publish_new()
 
         with self._connection() as db:
-            self._validate(db)
             mode = db.execute("PRAGMA journal_mode").fetchone()[0]
             if mode != "wal":
                 raise sqlite3.DatabaseError(
                     f"Expected a WAL-mode Limenex database: {self._path}"
                 )
+
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._validate(db)
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
 
     def _publish_new(self) -> None:
         fd, name = tempfile.mkstemp(
@@ -239,13 +255,15 @@ class SQLiteStateStore:
         if app_id != _APPLICATION_ID:
             raise sqlite3.DatabaseError("Not a recognized Limenex state database.")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version != _VERSION:
+        if version not in (2, _VERSION):
             raise sqlite3.DatabaseError(
                 f"Unsupported Limenex schema version {version}."
             )
 
         # Compare our own versioned DDL, including constraints and indexes.
-        expected = {" ".join(s.split()) for s in _SCHEMA}
+        expected = {
+            " ".join(s.split()) for s in (_SCHEMA_V2 if version == 2 else _SCHEMA)
+        }
         actual = {
             " ".join(row[0].split())
             for row in db.execute(
@@ -255,6 +273,11 @@ class SQLiteStateStore:
         }
         if actual != expected:
             raise sqlite3.DatabaseError("Invalid Limenex state database schema.")
+
+        if version == 2:
+            for statement in _ADDITIONS:
+                db.execute(statement)
+            db.execute(f"PRAGMA user_version={_VERSION}")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -304,6 +327,10 @@ class SQLiteStateStore:
         ).fetchall()
         for row in due:
             status = "unknown" if row["status"] == "active" else "expired"
+            if status == "unknown":
+                db.execute(
+                    "INSERT INTO unknown_outcomes VALUES (?,?)", (row["id"], now)
+                )
             cls._events(db, row["id"], status, now)
             db.execute(
                 "UPDATE reservations SET status=? WHERE id=?", (status, row["id"])
@@ -367,12 +394,13 @@ class SQLiteStateStore:
             "FROM reservations r JOIN targets t ON r.id=t.rid "
             "WHERE r.agent=? AND t.dimension=? AND r.status IN ('active','pending')"
         )
+        sql += " AND r.expires>?"
         if lower is None:
-            neg, pos = db.execute(sql, (agent, check.dimension)).fetchone()
+            neg, pos = db.execute(sql, (agent, check.dimension, now)).fetchone()
         else:
             neg, pos = db.execute(
                 sql + " AND r.created>? AND r.created<=?",
-                (agent, check.dimension, lower, now),
+                (agent, check.dimension, now, lower, now),
             ).fetchone()
         lo = base + int(neg or "0", 16)
         hi = base + int(pos or "0", 16)
@@ -392,6 +420,14 @@ class SQLiteStateStore:
                 return hi < threshold or threshold < lo
             case _:
                 raise ValueError(f"Unsupported operator: {check.operator}")
+
+    def inspect_checks(
+        self, agent_id: str, checks: tuple[ReservationCheck, ...]
+    ) -> tuple[bool, ...]:
+        """Compare numeric candidates against one read-only admission snapshot."""
+        with self._transaction(write=False) as db:
+            now = self._now()
+            return tuple(self._passes(db, agent_id, check, now) for check in checks)
 
     @staticmethod
     def _decision(
@@ -418,6 +454,24 @@ class SQLiteStateStore:
             r["verdict"], reservation, r["trigger_idx"], replayed
         )
 
+    def lookup_call(
+        self, key: str, skill_id: str, agent_id: str, argument_identity: bytes
+    ) -> tuple[ReservationDecision, str | None] | None:
+        """Resolve a historical call without consulting current policies."""
+        with self._transaction(write=True) as db:
+            row = db.execute(
+                "SELECT r.id, r.identity, t.policy FROM reservations r "
+                "LEFT JOIN admission_triggers t ON t.rid=r.id WHERE r.idem_key=?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            identity = json.loads(row["identity"])
+            if identity[:3] != [skill_id, agent_id, argument_identity.hex()]:
+                raise IdempotencyConflictError(key)
+            self._expire(db, self._now())
+            return self._decision(db, row["id"], replayed=True), row["policy"]
+
     def reserve(self, request: ReservationRequest) -> ReservationDecision:
         if len(request.targets) != 1:
             raise ValueError("reserve requires exactly one target")
@@ -426,6 +480,30 @@ class SQLiteStateStore:
     def reserve_many(self, request: ReservationRequest) -> ReservationDecision:
         with self._transaction(write=True) as db:
             return self._admit(db, request, self._now())
+
+    def reserve_with_policy_history(
+        self, request: ReservationRequest, policies: tuple[str, ...]
+    ) -> tuple[ReservationDecision, str | None]:
+        """Admit numeric checks and retain the original triggering policy."""
+        if len(policies) != len(request.checks):
+            raise ValueError("Each check requires a policy description.")
+        with self._transaction(write=True) as db:
+            decision = self._admit(db, request, self._now())
+            index = decision.triggered_check_index
+            if index is None:
+                return decision, None
+            hold = decision.reservation
+            if decision.replayed:
+                row = db.execute(
+                    "SELECT policy FROM admission_triggers WHERE rid=?", (hold.id,)
+                ).fetchone()
+                return decision, None if row is None else row[0]
+            policy = policies[index]
+            if hold is not None:
+                db.execute(
+                    "INSERT INTO admission_triggers VALUES (?,?)", (hold.id, policy)
+                )
+            return decision, policy
 
     def _admit(
         self, db: sqlite3.Connection, request: ReservationRequest, now: int
@@ -446,6 +524,43 @@ class SQLiteStateStore:
             if not self._passes(db, request.agent_id, check, now):
                 verdict, trigger = check.breach_verdict, index
                 break
+        return self._insert_decision(db, request, now, identity, verdict, trigger)
+
+    def reserve_ordered(self, request, expected, verdict, trigger, policy):
+        """Commit an observed policy prefix, or return None if it changed."""
+        if len(expected) != len(request.checks):
+            raise ValueError("Every reached numeric check needs an observation.")
+        with self._transaction(write=True) as db:
+            now = self._now()
+            prior = db.execute(
+                "SELECT r.id,r.identity,t.policy FROM reservations r LEFT JOIN "
+                "admission_triggers t ON t.rid=r.id WHERE r.idem_key=?",
+                (request.idempotency_key,),
+            ).fetchone()
+            self._expire(db, now)
+            if prior is not None:
+                if (
+                    json.loads(prior["identity"])[:3]
+                    != json.loads(_identity(request))[:3]
+                ):
+                    raise IdempotencyConflictError(request.idempotency_key)
+                return self._decision(db, prior["id"], replayed=True), prior["policy"]
+            if any(
+                self._passes(db, request.agent_id, c, now) != passed
+                for c, passed in zip(request.checks, expected)
+            ):
+                return None
+            decision = self._insert_decision(
+                db, request, now, _identity(request), verdict, trigger
+            )
+            if decision.reservation is not None and policy is not None:
+                db.execute(
+                    "INSERT INTO admission_triggers VALUES (?,?)",
+                    (decision.reservation.id, policy),
+                )
+            return decision, policy
+
+    def _insert_decision(self, db, request, now, identity, verdict, trigger):
         if verdict == "BLOCK":
             return ReservationDecision("BLOCK", None, trigger)
 

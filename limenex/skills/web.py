@@ -25,7 +25,6 @@ Policy guidance:
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Callable
 
 from limenex.core.engine import PolicyEngine
@@ -62,12 +61,6 @@ def make_post(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
         post(agent_id, destination, payload) -> ReturnT
     """
 
-    @engine.governed(POST_SKILL_ID, agent_id_param="agent_id")
-    async def _governed(
-        agent_id: str, destination: str, payload: dict[str, Any]
-    ) -> None:
-        pass
-
     async def post(
         agent_id: str,
         destination: str,
@@ -101,9 +94,7 @@ def make_post(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
                 param=None to govern how often post is called
                 (e.g. daily outbound request count).
 
-        Governance timing: state is recorded after governance passes but before
-        the executor runs. Executor failure does not roll back recorded state —
-        governance tracks authorisation, not execution outcome.
+        Usage settles only after the selected executor succeeds.
 
         Args:
             agent_id:     The agent initiating this POST. Used by the engine
@@ -126,12 +117,22 @@ def make_post(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
             BlockedError:              Policy verdict is BLOCK. Executor was not called.
             EscalationRequired:        Policy verdict is ESCALATE. Executor was not called.
         """
-        if destination not in registry:
-            raise UnregisteredExecutorError(POST_SKILL_ID, destination)
-        executor = registry[destination]
-        await _governed(agent_id=agent_id, destination=destination, payload=payload)
-        if asyncio.iscoroutinefunction(executor):
-            return await executor(payload=payload)
-        return executor(payload=payload)
+        arguments = dict(agent_id=agent_id, destination=destination, payload=payload)
+
+        def prepare(owned):
+            destination = owned["destination"]
+            if destination not in registry:
+                raise UnregisteredExecutorError(POST_SKILL_ID, destination)
+            executor = registry[destination]
+            return lambda: executor(payload=owned["payload"])
+
+        return await engine._execute(
+            POST_SKILL_ID,
+            agent_id,
+            arguments,
+            prepare,
+            {"BLOCK", "ESCALATE"},
+            registry=True,
+        )
 
     return post

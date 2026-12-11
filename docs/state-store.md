@@ -4,6 +4,34 @@ Use `ReservationStateStore` or `AsyncReservationStateStore` in
 `limenex/core/policy.py` for atomic admission. The legacy `StateStore`
 and `AsyncStateStore` protocols support `get` and `record`, not atomic limits.
 
+## Calling a governed skill
+
+Use `await engine.evaluate(...)` to inspect a call. With SQLite it includes
+live holds but reserves nothing. Call the governed skill to execute; an
+inspection result is not permission to dispatch later.
+
+For retryable work, use the same application request ID on every attempt:
+
+```python
+with engine.idempotency_key(request_id):
+    result = await charge(agent_id, provider, amount, currency)
+```
+
+A fresh success returns the executor's value. A bound retry does not execute
+again: inspect `EvaluationResult.reservation_status`, not the original return
+value. Refusals still follow `raise_on`. Without a supplied key, a crash can
+leave the caller unable to identify the original attempt. Use strings, finite
+numbers, booleans, `None`, lists, tuples, or string-keyed dictionaries for
+atomic call arguments. Strings and mapping keys must not contain surrogate
+code points. Atomic execution snapshots these values before evaluating policy.
+
+If an executor can confirm that no action took effect, raise
+`ConfirmedNonExecution` (from `limenex.core.engine`) from the original error.
+Limenex releases the hold and propagates that error. After an ambiguous
+failure, retry with the **same key**. If the status is `unknown`, check the
+provider before starting another attempt: expiry frees capacity, but does
+not prove the original action failed.
+
 ## Admission
 
 Resolve the idempotency key before checking capacity. For a bound key,

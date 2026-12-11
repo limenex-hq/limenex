@@ -22,7 +22,6 @@ Policy guidance:
 
 from __future__ import annotations
 
-import asyncio
 from typing import Callable
 
 from limenex.core.engine import PolicyEngine
@@ -61,12 +60,6 @@ def make_charge(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable
         charge(agent_id, provider, amount, currency) -> ReturnT
     """
 
-    @engine.governed(CHARGE_SKILL_ID, agent_id_param="agent_id")
-    async def _governed(
-        agent_id: str, provider: str, amount: float, currency: str
-    ) -> None:
-        pass
-
     async def charge(
         agent_id: str,
         provider: str,
@@ -98,9 +91,7 @@ def make_charge(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable
                 Matching is exact and case-sensitive. For broader rules
                 (e.g. "only allow stable fiat currencies"), use SemanticPolicy.
 
-        Governance timing: state is recorded after governance passes but before
-        the executor runs. Executor failure does not roll back recorded state —
-        governance tracks authorisation, not execution outcome.
+        Usage settles only after the selected executor succeeds.
 
         Args:
             agent_id:  The agent initiating this charge. Used by the engine
@@ -125,15 +116,25 @@ def make_charge(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable
             BlockedError:              Policy verdict is BLOCK. Executor was not called.
             EscalationRequired:        Policy verdict is ESCALATE. Executor was not called.
         """
-        if provider not in registry:
-            raise UnregisteredExecutorError(CHARGE_SKILL_ID, provider)
-        executor = registry[provider]
-        await _governed(
+        arguments = dict(
             agent_id=agent_id, provider=provider, amount=amount, currency=currency
         )
-        if asyncio.iscoroutinefunction(executor):
-            return await executor(amount=amount, currency=currency)
-        return executor(amount=amount, currency=currency)
+
+        def prepare(owned):
+            provider = owned["provider"]
+            if provider not in registry:
+                raise UnregisteredExecutorError(CHARGE_SKILL_ID, provider)
+            executor = registry[provider]
+            return lambda: executor(amount=owned["amount"], currency=owned["currency"])
+
+        return await engine._execute(
+            CHARGE_SKILL_ID,
+            agent_id,
+            arguments,
+            prepare,
+            {"BLOCK", "ESCALATE"},
+            registry=True,
+        )
 
     return charge
 
@@ -158,10 +159,6 @@ def make_spend(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
         An async callable with signature:
         spend(agent_id, service, amount_usd) -> ReturnT
     """
-
-    @engine.governed(SPEND_SKILL_ID, agent_id_param="agent_id")
-    async def _governed(agent_id: str, service: str, amount_usd: float) -> None:
-        pass
 
     async def spend(
         agent_id: str,
@@ -191,9 +188,7 @@ def make_spend(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
                 (e.g. "do not approve spend on unapproved services"), use
                 SemanticPolicy.
 
-        Governance timing: state is recorded after governance passes but before
-        the executor runs. Executor failure does not roll back recorded state —
-        governance tracks authorisation, not execution outcome.
+        Usage settles only after the selected executor succeeds.
 
         Args:
             agent_id:    The agent initiating this spend. Used by the engine
@@ -216,12 +211,22 @@ def make_spend(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
             BlockedError:              Policy verdict is BLOCK. Executor was not called.
             EscalationRequired:        Policy verdict is ESCALATE. Executor was not called.
         """
-        if service not in registry:
-            raise UnregisteredExecutorError(SPEND_SKILL_ID, service)
-        executor = registry[service]
-        await _governed(agent_id=agent_id, service=service, amount_usd=amount_usd)
-        if asyncio.iscoroutinefunction(executor):
-            return await executor(amount_usd=amount_usd)
-        return executor(amount_usd=amount_usd)
+        arguments = dict(agent_id=agent_id, service=service, amount_usd=amount_usd)
+
+        def prepare(owned):
+            service = owned["service"]
+            if service not in registry:
+                raise UnregisteredExecutorError(SPEND_SKILL_ID, service)
+            executor = registry[service]
+            return lambda: executor(amount_usd=owned["amount_usd"])
+
+        return await engine._execute(
+            SPEND_SKILL_ID,
+            agent_id,
+            arguments,
+            prepare,
+            {"BLOCK", "ESCALATE"},
+            registry=True,
+        )
 
     return spend

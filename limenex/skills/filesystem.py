@@ -29,7 +29,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from limenex.core.engine import PolicyEngine
+from limenex.core.engine import ConfirmedNonExecution, PolicyEngine
 
 __all__ = [
     "DELETE_SKILL_ID",
@@ -99,6 +99,10 @@ def make_delete(engine: PolicyEngine) -> Callable:
             PermissionError:     OS denies deletion.
         """
         path = Path(filepath)
+        try:
+            path.lstat()
+        except OSError as exc:
+            raise ConfirmedNonExecution() from exc
         if path.is_dir():
             path.rmdir()
         else:
@@ -163,7 +167,12 @@ def make_write(engine: PolicyEngine) -> Callable:
             FileNotFoundError:   Parent directory does not exist.
             PermissionError:     OS denies writing.
         """
-        Path(filepath).write_text(content, encoding="utf-8")
+        try:
+            stream = Path(filepath).open("w", encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
+            raise ConfirmedNonExecution() from exc
+        with stream:
+            stream.write(content)
 
     return write
 
@@ -217,6 +226,10 @@ def make_move(engine: PolicyEngine) -> Callable:
             FileNotFoundError:   Source path does not exist.
             PermissionError:     OS denies the move.
         """
+        try:
+            Path(src).lstat()
+        except OSError as exc:
+            raise ConfirmedNonExecution() from exc
         shutil.move(src, dst)
 
     return move

@@ -5,7 +5,7 @@ import sqlite3
 import time
 import traceback
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Empty
@@ -235,8 +235,6 @@ def _race_worker(path, key, gate, output):
 
 def _spend_for_race(key: str) -> ReservationRequest:
     # Leave enough time for Windows process startup and parent-side verification.
-    from dataclasses import replace
-
     return replace(_spend(key), execution_ttl_seconds=300)
 
 
@@ -572,3 +570,113 @@ def test_lossy_legacy_increment_preserves_snapshot(tmp_path):
     with pytest.raises(ValueError, match="exactly representable"):
         store.record("agent", "spend", 2**53 + 1)
     assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_inspection_excludes_due_holds_without_expiring_them(tmp_path, pending):
+    path = tmp_path / "state.db"
+    clock = Clock()
+    store = SQLiteStateStore(path, clock=clock)
+    store.record("agent", "spend", 40)
+    check = ReservationCheck("spend", "lte", 50, 1, "BLOCK")
+    request = replace(
+        _spend("hold", pending=pending),
+        checks=(
+            ReservationCheck(
+                "spend",
+                "lte",
+                0 if pending else 50,
+                10,
+                "ESCALATE" if pending else "BLOCK",
+            ),
+        ),
+    )
+    hold = store.reserve(request).reservation
+    assert store.inspect_checks("agent", (check,)) == (False,)
+    clock.now = hold.expires_at
+    assert store.inspect_checks("agent", (check,)) == (True,)
+    with sqlite3.connect(path) as db:
+        assert db.execute(
+            "SELECT status FROM reservations WHERE id=?", (hold.id,)
+        ).fetchone() == (hold.status,)
+        assert db.execute(
+            "SELECT kind FROM events WHERE rid=?", (hold.id,)
+        ).fetchall() == [("reservation",)]
+
+
+def test_zero_target_unknown_evidence_survives_reopen(tmp_path):
+    path = tmp_path / "state.db"
+    clock = Clock()
+    store = SQLiteStateStore(path, clock=clock)
+    req = ReservationRequest("key", "call", "agent", b"args", (), ())
+    hold = store.reserve_many(req).reservation
+    clock.now = hold.expires_at
+    for _ in range(2):
+        reopened = SQLiteStateStore(path, clock=clock)
+        decision, policy = reopened.lookup_call("key", "call", "agent", b"args")
+        assert decision.reservation.id == hold.id
+        assert decision.reservation.status == "unknown"
+        assert not decision.may_dispatch and policy is None
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT rid FROM unknown_outcomes").fetchall() == [(hold.id,)]
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
+
+
+def test_lookup_retains_original_policy(tmp_path):
+    path = tmp_path / "state.db"
+    req = _spend("historical", pending=True)
+    store = SQLiteStateStore(path)
+    original, _ = store.reserve_with_policy_history(req, ('{"threshold":0}',))
+    reopened = SQLiteStateStore(path)
+    replay, policy = reopened.lookup_call(
+        req.idempotency_key, req.skill_id, req.agent_id, req.argument_identity
+    )
+    assert replay.reservation.id == original.reservation.id
+    assert replay.replayed and policy == '{"threshold":0}'
+
+
+def test_upgrade_preserves_prior_tables_and_rolls_back_failed_ddl(
+    tmp_path, monkeypatch
+):
+    from limenex.core import sqlite_store as module
+
+    path = tmp_path / "state.db"
+    source = tmp_path / "state.json"
+    source.write_text('{"spend":{"agent":40}}', encoding="utf-8")
+    migrate_json_to_sqlite(source, path)
+    store = SQLiteStateStore(path)
+    hold = store.reserve(_spend("pending", pending=True)).reservation
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE admission_triggers")
+        db.execute("DROP TABLE unknown_outcomes")
+        db.execute("PRAGMA user_version=2")
+        tables = (
+            "reservations",
+            "targets",
+            "events",
+            "rollups",
+            "cutoffs",
+            "migrations",
+        )
+
+        def contents():
+            return [
+                db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table in tables
+            ]
+
+        baseline = contents()
+        with monkeypatch.context() as m:
+            m.setattr(module, "_ADDITIONS", (module._ADDITIONS[0], "INVALID DDL"))
+            with pytest.raises(sqlite3.DatabaseError):
+                SQLiteStateStore(path)
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='admission_triggers'"
+        ).fetchall()
+        assert contents() == baseline
+        reopened = SQLiteStateStore(path)
+        assert contents() == baseline
+        assert reopened.get("agent", "spend") == 40
+        replay = reopened.reserve(_spend("pending", pending=True))
+        assert replay.replayed and replay.reservation.id == hold.id

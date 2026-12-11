@@ -29,7 +29,6 @@ Policy guidance:
 
 from __future__ import annotations
 
-import asyncio
 from typing import Callable
 
 from limenex.core.engine import PolicyEngine
@@ -64,10 +63,6 @@ def make_send(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
         An async callable with signature:
         send(agent_id, channel, recipient, text) -> ReturnT
     """
-
-    @engine.governed(SEND_SKILL_ID, agent_id_param="agent_id")
-    async def _governed(agent_id: str, channel: str, recipient: str, text: str) -> None:
-        pass
 
     async def send(
         agent_id: str,
@@ -114,9 +109,7 @@ def make_send(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
                 param=None to govern how often send is called
                 (e.g. daily outbound message count).
 
-        Governance timing: state is recorded after governance passes but before
-        the executor runs. Executor failure does not roll back recorded state —
-        governance tracks authorisation, not execution outcome.
+        Usage settles only after the selected executor succeeds.
 
         Args:
             agent_id:   The agent initiating this send. Used by the engine
@@ -143,14 +136,24 @@ def make_send(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
             BlockedError:              Policy verdict is BLOCK. Executor was not called.
             EscalationRequired:        Policy verdict is ESCALATE. Executor was not called.
         """
-        if channel not in registry:
-            raise UnregisteredExecutorError(SEND_SKILL_ID, channel)
-        executor = registry[channel]
-        await _governed(
+        arguments = dict(
             agent_id=agent_id, channel=channel, recipient=recipient, text=text
         )
-        if asyncio.iscoroutinefunction(executor):
-            return await executor(recipient=recipient, text=text)
-        return executor(recipient=recipient, text=text)
+
+        def prepare(owned):
+            channel = owned["channel"]
+            if channel not in registry:
+                raise UnregisteredExecutorError(SEND_SKILL_ID, channel)
+            executor = registry[channel]
+            return lambda: executor(recipient=owned["recipient"], text=owned["text"])
+
+        return await engine._execute(
+            SEND_SKILL_ID,
+            agent_id,
+            arguments,
+            prepare,
+            {"BLOCK", "ESCALATE"},
+            registry=True,
+        )
 
     return send

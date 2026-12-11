@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Charge, spend, send, and post now record usage after executor success, not
+  before dispatch. With SQLite, a confirmed rejection releases the hold;
+  an unconfirmed outcome retains it until expiry.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added

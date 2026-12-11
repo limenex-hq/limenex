@@ -7,9 +7,15 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import json
+import warnings
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 from typing import Any, Awaitable, Callable, Protocol, cast, get_args
+from uuid import uuid4
 
 from .policy import (
     _NUMERIC_OPERATOR_FNS,
@@ -18,11 +24,16 @@ from .policy import (
     AsyncStateStore,
     BreachVerdict,
     DeterministicPolicy,
+    HoldTarget,
+    LimenexConfigWarning,
     PolicyStore,
+    ReservationCheck,
+    ReservationRequest,
     SemanticPolicy,
     StateStore,
     UnregisteredSkillError,
     Verdict,
+    _as_ledger_amount,
 )
 
 __all__ = [
@@ -32,6 +43,7 @@ __all__ = [
     "BlockedError",
     "EscalationRequired",
     "EvaluationResult",
+    "ConfirmedNonExecution",
     "PolicyEngine",
     "UnregisteredSkillError",
 ]
@@ -121,6 +133,14 @@ class EscalationRequired(Exception):
 # ---------------------------------------------------------------------------
 
 
+class ConfirmedNonExecution(Exception):
+    """Executor confirmation that the external action did not take effect.
+
+    Raise from the original failure to propagate that failure after release.
+    Never use this signal for a timeout or other unconfirmed effect.
+    """
+
+
 @dataclass
 class EvaluationResult:
     """The outcome of a single policy evaluation pass.
@@ -147,6 +167,12 @@ class EvaluationResult:
     triggered_by: DeterministicPolicy | SemanticPolicy | None
     _record_targets: list[tuple[str, float]] = field(default_factory=list)
 
+    reservation_id: str | None = None
+    idempotency_key: str | None = None
+    reservation_status: str | None = None
+    replayed: bool = False
+    may_dispatch: bool = False
+
     def __post_init__(self) -> None:
         if self.verdict != "ALLOW" and self.triggered_by is None:
             raise ValueError("triggered_by must be set when verdict is not ALLOW.")
@@ -159,6 +185,78 @@ class EvaluationResult:
 # ---------------------------------------------------------------------------
 # PolicyEngine
 # ---------------------------------------------------------------------------
+
+
+async def _resolved(value):
+    return await value if inspect.isawaitable(value) else value
+
+
+def _identity_bytes(kwargs):
+    def valid_string(value):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise LimenexConfigError(
+                "Surrogate code points are not supported in call arguments."
+            ) from exc
+        return value
+
+    def encode(value):
+        if type(value) is dict:
+            if not all(type(k) is str for k in value):
+                raise LimenexConfigError("Argument mapping keys must be strings.")
+            return [
+                "dict",
+                [[valid_string(k), encode(value[k])] for k in sorted(value)],
+            ]
+        if type(value) in (tuple, list):
+            return [type(value).__name__, [encode(v) for v in value]]
+        if type(value) is str:
+            return valid_string(value)
+        if value is None or type(value) in (bool, int, float):
+            return value
+        raise LimenexConfigError(
+            f"Unsupported governed argument: {type(value).__name__}"
+        )
+
+    return json.dumps(encode(kwargs), allow_nan=False, separators=(",", ":")).encode(
+        "ascii"
+    )
+
+
+def _policy_text(policy):
+    if policy is None:
+        return None
+    fields = asdict(policy)
+    if fields.get("values") is not None:
+        fields["values"] = sorted(fields["values"])
+    return json.dumps(fields, sort_keys=True, allow_nan=False)
+
+
+def _result(skill, agent, decision, text):
+    policy = None
+    if decision.verdict != "ALLOW":
+        if text is None:
+            raise LimenexConfigError("Historical triggering policy is unavailable.")
+        fields = json.loads(text)
+        if "rule" in fields:
+            policy = SemanticPolicy(**fields)
+        else:
+            if fields.get("values") is not None:
+                fields["values"] = frozenset(fields["values"])
+            policy = DeterministicPolicy(**fields)
+    hold = decision.reservation
+    return EvaluationResult(
+        decision.verdict,
+        skill,
+        agent,
+        policy,
+        reservation_id=hold.id if hold else None,
+        idempotency_key=hold.idempotency_key if hold else None,
+        reservation_status=hold.status if hold else None,
+        replayed=decision.replayed,
+        may_dispatch=decision.may_dispatch,
+    )
 
 
 class PolicyEngine:
@@ -199,6 +297,8 @@ class PolicyEngine:
         self._state_store = state_store
         self._llm_evaluator = llm_evaluator
         self._audit_logger = audit_logger
+        self._call_key = ContextVar("limenex_call_key", default=None)
+        self._legacy_warned = False
 
         # Cached once at instantiation — store types are immutable after init.
         self._policy_store_is_async = asyncio.iscoroutinefunction(policy_store.get)
@@ -215,22 +315,9 @@ class PolicyEngine:
     ) -> EvaluationResult:
         """Evaluate a skill call against all registered policies.
 
-        Fetches PolicyConfig for skill_id, iterates the unified policy list
-        in order, and short-circuits on the first non-ALLOW verdict.
-
-        For numeric DeterministicPolicy with stateful=True: reads cumulative
-        state via StateStore, adds the proposed param value (projective
-        check), and evaluates the sum against `value`. On pass, appends to
-        _record_targets for later persistence via record().
-
-        For numeric DeterministicPolicy with stateful=False: evaluates
-        kwargs[param] directly against `value` — no StateStore read, no
-        write, no contribution to _record_targets. Appropriate for per-call
-        limits (e.g. single charge caps).
-
-        For set-operator DeterministicPolicy: evaluates exact string
-        membership against policy.values — the StateStore is never consulted
-        and no state is recorded.
+        Inspect policies in order without changing governance state. SQLite
+        includes applicable live holds; get() alone reports settled usage.
+        An ALLOW here does not reserve capacity for a later execution.
 
         Args:
             skill_id:  The registered skill identifier.
@@ -258,9 +345,175 @@ class PolicyEngine:
         else:
             config = cast(PolicyStore, self._policy_store).get(skill_id)
 
-        record_targets: list[tuple[str, float]] = []
+        if hasattr(self._state_store, "reserve_many"):
+            return await self._atomic(skill_id, agent_id, kwargs, config.policies, None)
+        return await self._evaluate_legacy(skill_id, agent_id, kwargs, config.policies)
 
-        for policy in config.policies:
+    async def lookup_call(self, skill_id, agent_id, kwargs, key):
+        lookup = getattr(self._state_store, "lookup_call", None)
+        if lookup is None:
+            raise LimenexConfigError("Store lacks historical call lookup.")
+        found = await _resolved(
+            lookup(key, skill_id, agent_id, _identity_bytes(kwargs))
+        )
+        return None if found is None else _result(skill_id, agent_id, *found)
+
+    async def evaluate_and_reserve(
+        self, skill_id, agent_id, kwargs, *, idempotency_key=None
+    ):
+        """Admit without executing. Dispatch only when the result permits it.
+
+        Direct callers own settlement or release; governed skills handle both.
+        """
+        _identity_bytes(kwargs)
+        owned = deepcopy(kwargs)
+        return await self._admit_owned(
+            skill_id, agent_id, owned, idempotency_key=idempotency_key
+        )
+
+    async def _admit_owned(self, skill_id, agent_id, kwargs, *, idempotency_key):
+        if not skill_id or not agent_id:
+            raise LimenexConfigError("Skill and agent identifiers must not be empty.")
+        key = uuid4().hex if idempotency_key is None else idempotency_key
+        if not isinstance(key, str) or not key:
+            raise LimenexConfigError("An idempotency key must be a non-empty string.")
+        store = self._state_store
+        if not hasattr(store, "reserve_many"):
+            raise LimenexConfigError(
+                "Atomic admission requires a reservation-capable store."
+            )
+        if idempotency_key is not None and hasattr(store, "lookup_call"):
+            replay = await self.lookup_call(skill_id, agent_id, kwargs, key)
+            if replay is not None:
+                return replay
+        config = await _resolved(self._policy_store.get(skill_id))
+        for _ in range(3):
+            result = await self._atomic(
+                skill_id, agent_id, kwargs, config.policies, key
+            )
+            if result is not None:
+                return result
+        raise LimenexConfigError(
+            "Admission state changed repeatedly; nothing dispatched."
+        )
+
+    async def _atomic(self, skill, agent, kwargs, policies, key):
+        store = self._state_store
+        numeric = {}
+        errors = {}
+        for i, policy in enumerate(policies):
+            if (
+                not isinstance(policy, DeterministicPolicy)
+                or not policy.stateful
+                or policy.operator in _SET_OPERATOR_FNS
+            ):
+                continue
+            try:
+                delta = (
+                    _as_ledger_amount(kwargs[policy.param])
+                    if policy.param is not None
+                    else 0.0
+                )
+                numeric[i] = (
+                    ReservationCheck(
+                        policy.dimension,
+                        policy.operator,
+                        policy.value,
+                        delta,
+                        policy.breach_verdict,
+                    ),
+                    delta if policy.param is not None else 1.0,
+                )
+            except (KeyError, ValueError, TypeError) as exc:
+                errors[i] = exc
+        inspect_checks = getattr(store, "inspect_checks", None)
+        ordered = getattr(store, "reserve_ordered", None)
+        direct = key is not None and ordered is None
+        if direct and len(numeric) + len(errors) != len(policies):
+            raise LimenexConfigError("Store lacks ordered mixed-policy admission.")
+        if numeric and not direct and inspect_checks is None:
+            raise LimenexConfigError("Store lacks hold-aware inspection.")
+        outcomes = {}
+        if numeric and not direct:
+            values = await _resolved(
+                inspect_checks(agent, tuple(c for c, _ in numeric.values()))
+            )
+            if len(values) != len(numeric):
+                raise LimenexConfigError("Incomplete admission snapshot.")
+            outcomes = dict(zip(numeric, values))
+        verdict, trigger = "ALLOW", None
+        reached, observed = [], []
+        reached_targets = {}
+        for i, policy in enumerate(policies):
+            if i in errors:
+                if direct and reached:
+                    raise LimenexConfigError(
+                        "Store lacks ordered inspection to resolve an earlier numeric check before invalid input."
+                    ) from errors[i]
+                raise LimenexConfigError(str(errors[i])) from errors[i]
+            if i in numeric:
+                check, amount = numeric[i]
+                reached.append(check)
+                reached_targets.setdefault(check.dimension, amount)
+                if direct:
+                    continue
+                observed.append(outcomes[i])
+                if outcomes[i]:
+                    continue
+                verdict = policy.breach_verdict
+            else:
+                result = await self._evaluate_legacy(skill, agent, kwargs, [policy])
+                if result.verdict == "ALLOW":
+                    continue
+                verdict = result.verdict
+            trigger = i
+            break
+        targets = {}
+        if verdict == "ALLOW" or (key is not None and verdict == "ESCALATE"):
+            if errors:
+                raise LimenexConfigError("Invalid hold amount in call.")
+            for check, amount in numeric.values():
+                if targets.setdefault(check.dimension, amount) != amount:
+                    raise LimenexConfigError(
+                        "Inconsistent hold amounts for one dimension."
+                    )
+        policy = policies[trigger] if trigger is not None else None
+        if key is None:
+            return EvaluationResult(
+                verdict,
+                skill,
+                agent,
+                policy,
+                list(targets.items()) if verdict == "ALLOW" else [],
+            )
+        # A blocked request carries comparison targets but never persists them.
+        if verdict == "BLOCK":
+            targets = reached_targets
+        req = ReservationRequest(
+            key,
+            skill,
+            agent,
+            _identity_bytes(kwargs),
+            tuple(HoldTarget(d, a) for d, a in targets.items()),
+            tuple(reached),
+        )
+        if direct:
+            decision = await _resolved(store.reserve_many(req))
+            index = decision.triggered_check_index
+            text = (
+                None
+                if index is None or decision.replayed
+                else _policy_text(policies[index])
+            )
+            return _result(skill, agent, decision, text)
+        committed = await _resolved(
+            ordered(req, tuple(observed), verdict, trigger, _policy_text(policy))
+        )
+        return None if committed is None else _result(skill, agent, *committed)
+
+    async def _evaluate_legacy(self, skill_id, agent_id, kwargs, policies):
+        record_targets: list[tuple[str, float]] = []
+        for policy in policies:
 
             if isinstance(policy, DeterministicPolicy):
 
@@ -435,6 +688,96 @@ class PolicyEngine:
                     result.agent_id, dimension, value
                 )
 
+    @contextmanager
+    def idempotency_key(self, key: str):
+        """Supply the retry key for the governed invocation in this context."""
+        if not isinstance(key, str) or not key:
+            raise LimenexConfigError("An idempotency key must be a non-empty string.")
+        token = self._call_key.set(key)
+        try:
+            yield
+        finally:
+            self._call_key.reset(token)
+
+    async def _execute(
+        self, skill, agent, arguments, prepare, raising, *, registry=False
+    ):
+        store = self._state_store
+        atomic = callable(getattr(store, "reserve_many", None))
+        if atomic:
+            _identity_bytes(arguments)
+            arguments = deepcopy(arguments)
+        key = self._call_key.get()
+        token = self._call_key.set(None)
+        try:
+            result = None
+            if key is not None:
+                if not atomic:
+                    raise LimenexConfigError("A durable key requires an atomic store.")
+                if hasattr(store, "lookup_call"):
+                    result = await self.lookup_call(skill, agent, arguments, key)
+                elif registry:
+                    raise LimenexConfigError(
+                        "Registry retries require historical call lookup."
+                    )
+            if result is None:
+                # Resolve registry selectors before admission, but after historical replay.
+                invoke = prepare(arguments)
+                if atomic:
+                    if not all(
+                        callable(getattr(store, m, None)) for m in ("settle", "release")
+                    ):
+                        raise LimenexConfigError(
+                            "Atomic execution requires settle and release."
+                        )
+                    result = await self._admit_owned(
+                        skill, agent, arguments, idempotency_key=key
+                    )
+                else:
+                    if not self._legacy_warned:
+                        warnings.warn(
+                            "Legacy state store: execution is non-atomic; no durable replay or pending holds.",
+                            LimenexConfigWarning,
+                            stacklevel=3,
+                        )
+                        self._legacy_warned = True
+                    result = await self.evaluate(skill, agent, arguments)
+            if self._audit_logger is not None:
+                self._audit_logger.log(
+                    deepcopy(result), deepcopy(arguments) if atomic else arguments
+                )
+            if result.verdict in raising:
+                if result.verdict == "BLOCK":
+                    raise BlockedError(result)
+                raise EscalationRequired(result)
+            if result.verdict != "ALLOW" or (atomic and not result.may_dispatch):
+                return result
+            try:
+                value = await _resolved(invoke())
+            except ConfirmedNonExecution as exc:
+                if atomic:
+                    try:
+                        await _resolved(store.release(result.reservation_id))
+                    except Exception as error:
+                        raise RuntimeError(
+                            f"Could not release reservation {result.reservation_id}"
+                        ) from error
+                if isinstance(exc.__cause__, Exception):
+                    raise exc.__cause__ from None
+                raise
+            if atomic:
+                try:
+                    await _resolved(store.settle(result.reservation_id))
+                except Exception as error:
+                    raise RuntimeError(
+                        f"Could not settle reservation {result.reservation_id}"
+                    ) from error
+            else:
+                await self.record(result)
+            return value
+        finally:
+            self._call_key.reset(token)
+
     def governed(
         self,
         skill_id: str,
@@ -447,14 +790,11 @@ class PolicyEngine:
         Fetches the agent_id from the decorated function's arguments at call
         time using agent_id_param. By default, non-ALLOW verdicts raise.
         A non-ALLOW verdict not in raise_on returns its EvaluationResult
-        instead. Neither path executes the skill or records state. On ALLOW,
-        the wrapper returns the skill's own output and records state only
-        after successful execution.
+        instead. Neither refusal executes the skill. With an atomic store,
+        ESCALATE creates a pending reservation. A fresh success returns the
+        skill output; replay returns the admission result without dispatch.
 
-        Transparently supports both def and async def skill functions.
-        Sync skills wrapped by @governed run evaluate() and record() via
-        asyncio.run() — do not call sync governed skills from within a
-        running event loop. Use async def for skills called in async contexts.
+        Use an async skill inside a running event loop.
 
         Usage:
             @engine.governed("charge_card", agent_id_param="agent_id")
@@ -487,68 +827,37 @@ class PolicyEngine:
         ) -> Callable[..., Any]:
             sig = inspect.signature(fn)
 
+            async def run(args, kwargs):
+                bound = sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                if agent_id_param not in bound.arguments:
+                    raise LimenexConfigError(
+                        f"Missing agent_id_param={agent_id_param!r} in {skill_id!r}."
+                    )
+
+                def prepare(owned):
+                    call = inspect.BoundArguments(sig, owned)
+                    return lambda: fn(*call.args, **call.kwargs)
+
+                return await self._execute(
+                    skill_id,
+                    bound.arguments[agent_id_param],
+                    dict(bound.arguments),
+                    prepare,
+                    raising,
+                )
+
             if asyncio.iscoroutinefunction(fn):
 
                 @functools.wraps(fn)
                 async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                    bound = sig.bind(*args, **kwargs)
-                    bound.apply_defaults()
-                    if agent_id_param not in bound.arguments:
-                        raise LimenexConfigError(
-                            f"@governed could not find agent_id_param='{agent_id_param}' "
-                            f"in the arguments of skill '{fn.__name__}'. "
-                            f"Ensure the skill function accepts this argument."
-                        )
-                    agent_id = bound.arguments[agent_id_param]
-                    result = await self.evaluate(
-                        skill_id, agent_id, dict(bound.arguments)
-                    )
-                    if self._audit_logger is not None:
-                        self._audit_logger.log(result, dict(bound.arguments))
-
-                    if result.verdict != "ALLOW":
-                        if result.verdict not in raising:
-                            return result
-                        if result.verdict == "BLOCK":
-                            raise BlockedError(result)
-                        raise EscalationRequired(result)
-                    ret = await fn(*args, **kwargs)
-                    await self.record(result)
-                    return ret
+                    return await run(args, kwargs)
 
                 return async_wrapper
-
             else:
 
                 @functools.wraps(fn)
                 def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-                    bound = sig.bind(*args, **kwargs)
-                    bound.apply_defaults()
-                    if agent_id_param not in bound.arguments:
-                        raise LimenexConfigError(
-                            f"@governed could not find agent_id_param='{agent_id_param}' "
-                            f"in the arguments of skill '{fn.__name__}'. "
-                            f"Ensure the skill function accepts this argument."
-                        )
-                    agent_id = bound.arguments[agent_id_param]
-
-                    async def _run() -> Any:
-                        result = await self.evaluate(
-                            skill_id, agent_id, dict(bound.arguments)
-                        )
-                        if self._audit_logger is not None:
-                            self._audit_logger.log(result, dict(bound.arguments))
-
-                        if result.verdict != "ALLOW":
-                            if result.verdict not in raising:
-                                return result
-                            if result.verdict == "BLOCK":
-                                raise BlockedError(result)
-                            raise EscalationRequired(result)
-                        ret = fn(*args, **kwargs)
-                        await self.record(result)
-                        return ret
-
                     try:
                         asyncio.get_running_loop()
                     except RuntimeError:
@@ -560,7 +869,7 @@ class PolicyEngine:
                             "async def and await it instead."
                         )
 
-                    return asyncio.run(_run())
+                    return asyncio.run(run(args, kwargs))
 
                 return sync_wrapper
 
