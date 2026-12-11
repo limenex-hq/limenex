@@ -30,7 +30,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     path = Path(args.path)
     if not path.exists():
         print(
-            f"✗ Invalid — policy file not found at '{path}'. "
+            f"Invalid: policy file not found at '{path}'. "
             f"Create the file or pass a path as the first argument "
             f"(e.g. `python -m limenex validate config/policies.yaml`).",
             file=sys.stderr,
@@ -39,13 +39,13 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     try:
         store = LocalFilePolicyStore(path)
     except (FileNotFoundError, ValueError, yaml.YAMLError) as exc:
-        print(f"✗ Invalid — {exc}", file=sys.stderr)
+        print(f"Invalid: {exc}", file=sys.stderr)
         return 1
 
     skills = store._configs
     total, deterministic, semantic = _count_policies(skills)
     print(
-        f"✓ Valid — {len(skills)} skill{'s' if len(skills) != 1 else ''}, "
+        f"Valid: {len(skills)} skill{'s' if len(skills) != 1 else ''}, "
         f"{total} polic{'ies' if total != 1 else 'y'} "
         f"({deterministic} deterministic, {semantic} semantic)"
     )

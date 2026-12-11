@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -41,7 +44,7 @@ filesystem.write:
     )
     assert main(["validate", str(policies)]) == 0
     out = capsys.readouterr().out
-    assert "✓ Valid" in out
+    assert "Valid:" in out
     assert "2 skills" in out
     assert "3 policies" in out
     assert "2 deterministic" in out
@@ -52,7 +55,7 @@ def test_validate_missing_file(tmp_path, capsys):
     missing = tmp_path / "does" / "not" / "exist.yaml"
     assert main(["validate", str(missing)]) == 1
     err = capsys.readouterr().err
-    assert "✗ Invalid" in err
+    assert "Invalid:" in err
     assert "not found" in err
     # The actionable hint should be present so developers know how to fix it.
     assert "python -m limenex validate" in err
@@ -71,7 +74,7 @@ finance.spend:
     )
     assert main(["validate", str(policies)]) == 1
     err = capsys.readouterr().err
-    assert "✗ Invalid" in err
+    assert "Invalid:" in err
     assert "verdict_ceiling" in err
     assert "finance.spend" in err
 
@@ -111,7 +114,7 @@ finance.spend:
     monkeypatch.chdir(tmp_path)
     assert main(["validate"]) == 0
     out = capsys.readouterr().out
-    assert "✓ Valid" in out
+    assert "Valid:" in out
 
 
 def test_cli_entry_point_requires_subcommand(capsys):
@@ -124,4 +127,39 @@ def test_validate_malformed_yaml(tmp_path, capsys):
     policies = _write_policies(tmp_path, "not: valid: yaml: [unclosed")
     assert main(["validate", str(policies)]) == 1
     err = capsys.readouterr().err
-    assert "✗ Invalid" in err
+    assert "Invalid:" in err
+
+
+@pytest.mark.parametrize("valid_policy", [True, False], ids=["valid", "invalid"])
+def test_validate_ascii_streams(tmp_path, valid_policy):
+    body = (
+        "finance.spend:\n"
+        "  policies:\n"
+        "    - type: semantic\n"
+        "      rule: Known vendor?\n"
+        "      verdict_ceiling: ESCALATE\n"
+        if valid_policy
+        else "not: valid: yaml: [unclosed"
+    )
+    policies = _write_policies(tmp_path, body)
+    result = subprocess.run(
+        [sys.executable, "-m", "limenex", "validate", str(policies)],
+        env={**os.environ, "PYTHONIOENCODING": "ascii:strict"},
+        capture_output=True,
+        text=True,
+        encoding="ascii",
+    )
+
+    if valid_policy:
+        assert result.returncode == 0, result.stderr
+        assert (
+            result.stdout.strip()
+            == "Valid: 1 skill, 1 policy (0 deterministic, 1 semantic)"
+        )
+        assert result.stderr == ""
+    else:
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr.startswith("Invalid: ")
+        assert result.stderr.removeprefix("Invalid: ").strip()
+        assert "Traceback" not in result.stderr
