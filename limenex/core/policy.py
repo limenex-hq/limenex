@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import warnings
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import Callable, Literal, Protocol, get_args, runtime_checkable
 
@@ -19,6 +20,16 @@ __all__ = [
     "PolicyConfig",
     "StateStore",
     "AsyncStateStore",
+    "HoldTarget",
+    "ReservationCheck",
+    "ReservationRequest",
+    "Reservation",
+    "ReservationStatus",
+    "ReservationDecision",
+    "IdempotencyConflictError",
+    "ReservationTransitionError",
+    "ReservationStateStore",
+    "AsyncReservationStateStore",
     "PolicyStore",
     "AsyncPolicyStore",
     "UnregisteredSkillError",
@@ -480,6 +491,186 @@ class AsyncStateStore(Protocol):
     async def record(self, agent_id: str, dimension: str, value: float) -> None:
         """Persist a completed action value against a dimension."""
         ...
+
+
+# ---------------------------------------------------------------------------
+# Reservations
+# ---------------------------------------------------------------------------
+
+
+ReservationStatus = Literal[
+    "active", "pending", "settled", "released", "expired", "unknown"
+]
+
+
+class IdempotencyConflictError(ValueError):
+    """A bound key was reused for a different call."""
+
+
+class ReservationTransitionError(ValueError):
+    """The reservation does not exist or cannot make the requested transition."""
+
+
+@dataclass(frozen=True)
+class HoldTarget:
+    """Signed ledger increment; live holds may settle or release independently."""
+
+    dimension: str
+    amount: float
+
+
+@dataclass(frozen=True)
+class ReservationCheck:
+    """A numeric admission condition, in the caller's policy order."""
+
+    dimension: str
+    operator: Literal["lt", "lte", "gt", "gte", "eq", "neq"]
+    threshold: float
+    comparison_delta: float
+    breach_verdict: BreachVerdict
+    window_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class ReservationRequest:
+    """One call and its complete set of checks and distinct hold targets."""
+
+    idempotency_key: str
+    skill_id: str
+    agent_id: str
+    argument_identity: bytes
+    targets: tuple[HoldTarget, ...]
+    checks: tuple[ReservationCheck, ...]
+    execution_ttl_seconds: int = 300
+    pending_ttl_seconds: int = 86400
+
+    def __post_init__(self) -> None:
+        if not self.idempotency_key or not self.skill_id or not self.agent_id:
+            raise ValueError("idempotency_key, skill_id, and agent_id are required.")
+        if not isinstance(self.argument_identity, bytes):
+            raise TypeError("argument_identity must be bytes.")
+        if not isinstance(self.targets, tuple) or not isinstance(self.checks, tuple):
+            raise TypeError("targets and checks must be tuples.")
+
+        for ttl in (self.execution_ttl_seconds, self.pending_ttl_seconds):
+            if type(ttl) is not int or ttl <= 0:
+                raise ValueError("Reservation TTLs must be positive integer seconds.")
+
+        dimensions: set[str] = set()
+        for target in self.targets:
+            if not target.dimension or target.dimension in dimensions:
+                raise ValueError(
+                    "Hold targets must have distinct, non-empty dimensions."
+                )
+            if not math.isfinite(target.amount):
+                raise ValueError("Hold amounts must be finite.")
+            dimensions.add(target.dimension)
+
+        for check in self.checks:
+            if check.dimension not in dimensions:
+                raise ValueError("Each check must refer to a hold target.")
+            if check.operator not in _NUMERIC_OPERATOR_FNS:
+                raise ValueError("Reservation checks require a numeric operator.")
+            if check.breach_verdict not in _VALID_BREACH_VERDICTS:
+                raise ValueError("breach_verdict must be BLOCK or ESCALATE.")
+            if not math.isfinite(check.threshold) or not math.isfinite(
+                check.comparison_delta
+            ):
+                raise ValueError("Thresholds and comparison deltas must be finite.")
+            window = check.window_seconds
+            if window is not None and (type(window) is not int or window <= 0):
+                raise ValueError("window_seconds must be positive integer seconds.")
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """Snapshot of one call's holds. Timestamps are timezone-aware UTC."""
+
+    id: str
+    idempotency_key: str
+    agent_id: str
+    targets: tuple[HoldTarget, ...]
+    created_at: datetime
+    expires_at: datetime
+    status: ReservationStatus
+
+
+@dataclass(frozen=True)
+class ReservationDecision:
+    """Original admission verdict plus the reservation's current state."""
+
+    verdict: Verdict
+    reservation: Reservation | None
+    triggered_check_index: int | None = None
+    replayed: bool = False
+
+    def __post_init__(self) -> None:
+        if self.verdict not in ("ALLOW", "BLOCK", "ESCALATE"):
+            raise ValueError("Invalid reservation verdict.")
+        if (self.verdict == "ALLOW") != (self.triggered_check_index is None):
+            raise ValueError("Only a breach identifies a triggering check.")
+        if self.triggered_check_index is not None and self.triggered_check_index < 0:
+            raise ValueError("triggered_check_index must be non-negative.")
+        if self.verdict == "BLOCK":
+            if self.reservation is not None or self.replayed:
+                raise ValueError("BLOCK neither creates nor replays a reservation.")
+        elif self.reservation is None:
+            raise ValueError("ALLOW and ESCALATE require a reservation.")
+        elif not self.replayed:
+            expected = "active" if self.verdict == "ALLOW" else "pending"
+            if self.reservation.status != expected:
+                raise ValueError(f"A fresh {self.verdict} requires status {expected}.")
+
+    @property
+    def may_dispatch(self) -> bool:
+        """Only a newly admitted execution may dispatch."""
+        return self.verdict == "ALLOW" and not self.replayed
+
+
+@runtime_checkable
+class ReservationStateStore(StateStore, Protocol):
+    """Atomic store contract. Legacy get/record stores need not implement it."""
+
+    def get(
+        self, agent_id: str, dimension: str, window_seconds: int | None = None
+    ) -> float:
+        """Return settled totals only; None selects the lifetime total."""
+        ...
+
+    def reserve(self, request: ReservationRequest) -> ReservationDecision:
+        """Single-target admission; reject requests with other target counts."""
+        ...
+
+    def reserve_many(self, request: ReservationRequest) -> ReservationDecision:
+        """Resolve the key or admit the complete call in one atomic decision."""
+        ...
+
+    def settle(self, reservation_id: str) -> None:
+        """Settle once on confirmed success, using admission time for usage windows."""
+        ...
+
+    def release(self, reservation_id: str) -> None:
+        """Release all holds once after confirmed non-execution."""
+        ...
+
+
+@runtime_checkable
+class AsyncReservationStateStore(AsyncStateStore, Protocol):
+    """Coroutine counterpart to ReservationStateStore, with identical semantics."""
+
+    async def get(
+        self, agent_id: str, dimension: str, window_seconds: int | None = None
+    ) -> float: ...
+
+    async def reserve(self, request: ReservationRequest) -> ReservationDecision: ...
+
+    async def reserve_many(
+        self, request: ReservationRequest
+    ) -> ReservationDecision: ...
+
+    async def settle(self, reservation_id: str) -> None: ...
+
+    async def release(self, reservation_id: str) -> None: ...
 
 
 # ---------------------------------------------------------------------------
