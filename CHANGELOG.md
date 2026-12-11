@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-11
+
+### Added
+
+- Add a CrewAI multi-agent governance example notebook. (#4, PR #10)
+- Add `raise_on` to `@governed` so callers can receive selected refusal
+  verdicts as `EvaluationResult` values. Raising remains the default. (#8)
+
+### Fixed
+
+- A synchronous `@governed` skill called inside a running event loop now
+  reports an actionable error directing callers to an async skill. (#7)
+- `python -m limenex validate` uses ASCII status labels so reporting a valid
+  policy no longer fails on consoles that cannot encode the check mark. (#9)
+
 ## [0.1.0] - 2026-04-20
+
+Published on [GitHub](https://github.com/limenex-hq/limenex/releases/tag/v0.1.0) and [PyPI](https://pypi.org/project/limenex/0.1.0/).
 
 Initial public release. Limenex is a deterministic stateful governance layer for
 AI agents — see the [README](./README.md) for features, quickstart, and examples.
@@ -18,5 +35,6 @@ AI agents — see the [README](./README.md) for features, quickstart, and exampl
   policies YAML file, with clear error messages and skill/policy counts.
   (#2, thanks [@mvanhorn](https://github.com/mvanhorn))
 
-[Unreleased]: https://github.com/limenex-hq/limenex/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/limenex-hq/limenex/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/limenex-hq/limenex/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/limenex-hq/limenex/releases/tag/v0.1.0
