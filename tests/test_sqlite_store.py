@@ -82,7 +82,9 @@ def test_numeric_admission_rejects_only_fresh_escalation(tmp_path, method):
     path = tmp_path / "state.db"
     store = SQLiteStateStore(path, clock=Clock())
     req = _spend("restricted", pending=True)
-    with pytest.raises(ValueError, match=r"ESCALATE.*evaluate_and_reserve"):
+    with pytest.raises(
+        ValueError, match=r"ESCALATE.*governed skill.*approval or editing"
+    ):
         _numeric_admit(store, method, req)
     with sqlite3.connect(path) as db:
         for table in (

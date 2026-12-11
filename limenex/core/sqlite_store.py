@@ -795,8 +795,8 @@ class SQLiteStateStore:
                 break
         if verdict == "ESCALATE":
             raise ValueError(
-                "Fresh ESCALATE requires governed admission; use "
-                "PolicyEngine.evaluate_and_reserve() to create a pending request."
+                "Fresh ESCALATE requires governed admission; use a governed "
+                "skill if the pending request must support approval or editing."
             )
         return self._insert_decision(db, request, now, identity, verdict, trigger)
 

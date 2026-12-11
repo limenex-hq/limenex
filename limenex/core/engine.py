@@ -206,6 +206,50 @@ async def _resolved(value):
     return await value if inspect.isawaitable(value) else value
 
 
+def _legacy_audit_snapshot(arguments):
+    """Copy plain audit data without invoking hooks on legacy skill arguments."""
+    pending = object()
+    memo = {}
+
+    def snapshot(value):
+        kind = type(value)
+        if (
+            value is None
+            or kind is bool
+            or kind is int
+            or kind is float
+            or kind is str
+            or kind is bytes
+        ):
+            return value
+        if kind is not dict and kind is not list and kind is not tuple:
+            raise ValueError("legacy audit snapshot unavailable: unsupported value")
+
+        key = id(value)
+        if key in memo:
+            if memo[key] is pending:
+                raise ValueError("legacy audit snapshot unavailable: cyclic arguments")
+            return memo[key]
+
+        memo[key] = pending
+        if kind is dict:
+            copied = {}
+            for name, item in value.items():
+                if type(name) is not str:
+                    raise ValueError(
+                        "legacy audit snapshot unavailable: non-string key"
+                    )
+                copied[name] = snapshot(item)
+        elif kind is list:
+            copied = [snapshot(item) for item in value]
+        else:
+            copied = tuple(snapshot(item) for item in value)
+        memo[key] = copied
+        return copied
+
+    return snapshot(arguments)
+
+
 def _identity_bytes(kwargs):
     def valid_string(value):
         try:
@@ -1006,7 +1050,7 @@ class PolicyEngine:
             original_reservation_id=done.reservation_id,
         )
 
-    def _audit(self, result, arguments, *, rejected=None, owned=True):
+    def _audit(self, result, arguments, *, rejected=None, legacy=False):
         if self._audit_logger is None:
             return
         try:
@@ -1031,9 +1075,10 @@ class PolicyEngine:
                 result._audit_versions = getattr(
                     self._policy_store, "audit_versions", (None, None)
                 )
-            self._audit_logger.log(
-                deepcopy(result), deepcopy(arguments) if owned else arguments
+            snapshot = (
+                _legacy_audit_snapshot(arguments) if legacy else deepcopy(arguments)
             )
+            self._audit_logger.log(deepcopy(result), snapshot)
         except Exception:
             traceback.print_exc()
 
@@ -1223,7 +1268,7 @@ class PolicyEngine:
                         result = await self.evaluate(skill, agent, arguments)
                     finally:
                         self._legacy_dispatch_args.reset(token_args)
-            self._audit(result, arguments, owned=atomic)
+            self._audit(result, arguments, legacy=not atomic)
             if result.verdict in raising:
                 if result.verdict == "BLOCK":
                     raise BlockedError(result)

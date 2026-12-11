@@ -160,7 +160,12 @@ or discard the database to clear the error.
 ### Limit retained history
 
 `SQLiteStateStore` in `limenex/core/sqlite_store.py` retains settled
-history by default. To bound it, set `retention_seconds` by dimension
+history by default. It also stores recoverable call arguments for admitted
+calls, even when JSONL auditing is disabled. Pruning settled history does
+not erase those arguments. Protect the database files and their backups
+as sensitive data.
+
+To bound settled history, set `retention_seconds` by dimension
 (e.g. `{"spend": 604800}`) and call `sweep_expired()`. Choose at least
 the longest window you need. Pruning keeps lifetime totals and key
 bindings; a window reaching into discarded history raises, even after
