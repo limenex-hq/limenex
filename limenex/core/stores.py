@@ -79,7 +79,10 @@ class LocalFileStateStore:
             return data.get(dimension, {}).get(agent_id, 0.0)
 
     def record(self, agent_id: str, dimension: str, value: float) -> None:
-        """Increment a balance without replacing valid state on invalid input."""
+        """Increment a balance without replacing valid state on invalid input.
+
+        A separate get() followed by record() is not atomic admission.
+        """
         if not isinstance(agent_id, str) or not agent_id:
             raise ValueError("agent_id must be a nonempty string.")
         if not isinstance(dimension, str) or not dimension:

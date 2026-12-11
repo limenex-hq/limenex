@@ -42,6 +42,11 @@ POST_SKILL_ID: str = "web.post"
 def make_post(engine: PolicyEngine, registry: dict[str, Callable]) -> Callable:
     """Return a governed HTTP POST skill bound to engine.
 
+    If the executor can prove the action did not take effect, raise
+    ConfirmedNonExecution (limenex.core.engine) from the original error
+    to release the SQLite hold. An ambiguous failure, including a timeout
+    after dispatch, leaves the hold until expiry.
+
     Call once at application startup. The returned callable is safe to reuse
     across concurrent async tasks — no shared mutable state.
 

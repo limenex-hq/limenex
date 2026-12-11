@@ -19,37 +19,18 @@ __all__ = ["LocalAuditLogger", "VerificationResult", "verify"]
 
 
 class LocalAuditLogger:
-    """Appends structured JSON audit entries to a local log file (JSONL).
+    """Append chained JSONL evidence for governed calls.
 
-    Each line is a self-contained JSON object:
-        {
-          "timestamp": "2026-03-25T12:00:00+00:00",
-          "agent_id":  "agent_007",
-          "skill_id":  "charge_card",
-          "kwargs":    {"amount": 120.0, "merchant": "AWS"},
-          "verdict":   "ALLOW",
-          "triggered_by": null
-        }
+    Selected fields from a replay (not a complete verifiable record):
+    {"event": "replay", "verdict": "ESCALATE", "reservation_status": "settled"}
 
-    For set-operator DeterministicPolicy triggers, triggered_by emits
-    "values" (sorted list) instead of "value":
-        {
-          ...
-          "triggered_by": {
-            "type": "deterministic",
-            "dimension": "allowed_filepaths",
-            "operator": "in",
-            "values": ["/tmp", "/workspace"],
-            "breach_verdict": "BLOCK"
-          }
-        }
-
-    Non-JSON-serialisable kwargs values are safely repr()-ed rather
-    than raising — the audit log must never crash a skill call.
+    The verdict is historical; the status is observed at lookup. Each
+    complete record includes prev_hash and hash. An unchained legacy log
+    must be archived before writing a fresh chain. Append failures are
+    reported on stderr without changing the governed action's outcome.
 
     Args:
-        path: Path to the audit log file. Parent directories are created
-              automatically. Defaults to .limenex/audit.log.
+        path: Audit log path. Defaults to .limenex/audit.log.
     """
 
     def __init__(self, path: str | Path = ".limenex/audit.log") -> None:

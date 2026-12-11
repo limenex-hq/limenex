@@ -17,91 +17,46 @@ Requests expire after 24 hours unless the triggering policy sets
 `alist_pending`, and `aexpire_pending`. Restrict access to the database:
 pending records contain the original call arguments.
 
-## Calling a governed skill
+## Application usage
 
-Use `await engine.evaluate(...)` to inspect a call. With SQLite it includes
-live holds but reserves nothing. Call the governed skill to execute; an
-inspection result is not permission to dispatch later.
-
-For retryable work, use the same application request ID on every attempt:
-
-```python
-with engine.idempotency_key(request_id):
-    result = await charge(agent_id, provider, amount, currency)
-```
-
-A fresh success returns the executor's value. A bound retry does not execute
-again: inspect `EvaluationResult.reservation_status`, not the original return
-value. Refusals still follow `raise_on`. Without a supplied key, a crash can
-leave the caller unable to identify the original attempt. Use strings, finite
-numbers, booleans, `None`, lists, tuples, or string-keyed dictionaries for
-atomic call arguments. Strings and mapping keys must not contain surrogate
-code points. Atomic execution snapshots these values before evaluating policy.
-
-If an executor can confirm that no action took effect, raise
-`ConfirmedNonExecution` (from `limenex.core.engine`) from the original error.
-Limenex releases the hold and propagates that error. After an ambiguous
-failure, retry with the **same key**. If the status is `unknown`, check the
-provider before starting another attempt: expiry frees capacity, but does
-not prove the original action failed.
-
-## Configure an amount limit and a call limit
-
-In `policies.yaml`, use `lte` for an inclusive ceiling. This policy allows
-up to $50 per agent in 24 hours and at most ten charges in one hour:
-
-```yaml
-finance.charge:
-  policies:
-    - type: deterministic
-      dimension: spend
-      operator: lte
-      value: 50
-      param: amount
-      breach_verdict: BLOCK
-      window: 24h
-      velocity_count: 10
-      velocity_window: 1h
-```
-
-The tenth charge can pass; an eleventh is refused even if the tenth is
-still in flight. A zero-dollar charge uses one call slot. Use the same
-`agent_id` (for example, `"org"`) for calls that should share a budget.
-
-Use a positive integer followed by `s`, `m`, `h`, or `d` for a window.
-Omitting `window` keeps lifetime amount accounting. `velocity_window`
-requires `velocity_count`; its default is the amount window, or `1h` if
-there is none. These fields apply only to stateful numeric policies.
-
-Amount and velocity windows and explicit execution TTLs are limited to
-2,147,483,647 seconds (inclusive). Admission also requires the expiry to
-fit within the UTC datetime range.
-
-Set `reservation_ttl_seconds` to change how long an execution hold remains
-valid, not how far back a limit looks. The shortest explicit TTL applies;
-without one, execution holds last 300 seconds. Pending expiry is unchanged.
-Use SQLite for these policies: a legacy `get`/`record` store cannot inspect
-a rolling limit or enforce an explicit TTL, even if a lifetime inspection
-returns `ALLOW`.
+See [stateful governance](stateful.md) for governed calls, retries, executor
+outcomes, and approvals. See [stateful policy fields](policies.md) for
+amount and call limits, windows, and TTL configuration.
 
 ## Admission
 
-Resolve the idempotency key before checking capacity. For a bound key,
-compare skill, agent, exact argument identity, and targets (dimensions,
-amounts, and applicable windows). Use deterministic argument identity,
-not `repr()`. A match returns the original reservation ID and current
-status without extending its expiry. A mismatch raises
-`IdempotencyConflictError`. Neither case authorizes dispatch.
+The table describes a **fresh governed call using SQLite**, not a direct
+call to a store primitive. Admission checks policies in order. Checking
+capacity, binding the key, and creating all holds for the call are one
+atomic decision. A read-only `engine.evaluate()` creates none of these.
 
-For a new key, use one transaction for the ordered checks, key binding,
-and all distinct holds. `reserve` takes one target; use `reserve_many` for
-a batch. Stop at the first non-`ALLOW` in configured order.
-
-| Verdict | Action |
+| Verdict | Governed execution |
 | --- | --- |
-| `ALLOW` | Bind the key and create one active reservation across all targets. Only a fresh `ALLOW` may dispatch. |
-| `BLOCK` | Create no hold or binding. A retry is a fresh admission attempt. |
-| `ESCALATE` | Bind the key and create one pending reservation covering all targets. Do not dispatch. |
+| `ALLOW` | Bind the key and reserve the targets. Only a fresh admission permits dispatch. |
+| `BLOCK` | Do not dispatch, reserve, or bind the key. A retry is a fresh admission. |
+| `ESCALATE` | Bind the key and create the pending request and its reservation together. Return or surface the pending ID without dispatching. |
+
+SQLite's `reserve()` (one target), `reserve_many()` (a batch), and
+`reserve_with_policy_history()` are lower-level operations. If a fresh
+request triggers `ESCALATE`, they raise `ValueError` before creating a
+hold or pending request. Use a governed skill when the application must
+later approve, reject, or edit the request.
+
+A matching key already bound by governed admission is different: SQLite
+returns the historical decision and current reservation status without
+creating another hold. This includes a matching prior escalation; the
+fresh-escalation error does not apply. A conflicting request is not a
+replay and raises `IdempotencyConflictError`. Store implementations must
+compare request identity deterministically, not via `repr()`, and must
+not extend a reservation's expiry on replay.
+
+For low-level SQLite requests, identity includes the skill, agent, exact
+argument identity, targets (dimensions and amounts), and applicable check
+windows. Governed historical lookup matches the original call without
+requiring current policy to reproduce its old checks. Atomic calls snapshot
+arguments before evaluation: use finite numbers, booleans, `None`, strings,
+lists, tuples, or string-keyed dictionaries. Strings and keys must not
+contain surrogate code points.
 
 `get()` reports settled usage as a float. Admission compares the exact sums of
 the stored binary amounts, not the rounded value returned by `get()`. Integer
@@ -142,6 +97,11 @@ non-execution. Repeating the same successful transition is a no-op. Reject
 settlement while pending or after expiry. Raise `ReservationTransitionError`
 for unknown IDs or contradictory transitions.
 
+The shortest explicit execution TTL among applicable numeric policies
+applies; without one, execution holds last 300 seconds. A store must reject
+an expiry outside the UTC datetime range. A legacy store cannot enforce an
+explicit execution TTL, even if a lifetime inspection returns `ALLOW`.
+
 At `now >= expires_at`, free all holds without settlement and retain the key.
 Admission and replay must see expiry without waiting for a background sweep.
 
@@ -169,28 +129,8 @@ raises an error rather than falling back to JSON. Use a local disk, not a
 network share or sync folder. Atomic admission requires the reservation
 API; separate `get()` and `record()` calls are not atomic.
 
-### Migrate or roll back
-
-Stop writers before migration:
-
-```python
-from limenex.core.stores import migrate_json_to_sqlite
-
-migrate_json_to_sqlite(".limenex/state.json", ".limenex/state.db")
-```
-
-The original stays in place. `state.json.bak` preserves its exact bytes;
-a conflicting backup stops the import. Repeating a completed migration
-does not overwrite later SQLite activity. Imported balances count in full
-from migration time because JSON has no event timestamps.
-
-To roll back before new SQLite activity, stop writers, verify the JSON
-against its backup, and explicitly pass
-`LocalFileStateStore(".limenex/state.json")` from `limenex.core.stores`
-instead of using automatic selection. After new activity, preserve the
-database and its WAL files and reconcile balances, holds, and unknown
-outcomes first. The backup has no later settlements or retry keys; do not
-blindly replay calls against it.
+For forward cutover, backup verification, rollback, and legacy audit-log
+rotation, follow [migration and rollback](migration-0.2.0.md).
 
 ### Recover call counts after an older JSON import
 

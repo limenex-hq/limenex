@@ -527,7 +527,10 @@ class StateStore(Protocol):
         ...
 
     def record(self, agent_id: str, dimension: str, value: float) -> None:
-        """Persist a completed action value against a dimension."""
+        """Persist a completed action value against a dimension.
+
+        A separate get() followed by record() is not atomic admission.
+        """
         ...
 
 
@@ -544,7 +547,10 @@ class AsyncStateStore(Protocol):
         ...
 
     async def record(self, agent_id: str, dimension: str, value: float) -> None:
-        """Persist a completed action value against a dimension."""
+        """Persist a completed action value against a dimension.
+
+        A separate get() followed by record() is not atomic admission.
+        """
         ...
 
 

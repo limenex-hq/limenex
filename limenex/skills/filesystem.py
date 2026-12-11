@@ -48,6 +48,9 @@ MOVE_SKILL_ID: str = "filesystem.move"
 def make_delete(engine: PolicyEngine) -> Callable:
     """Return a governed delete skill bound to engine.
 
+    A failed preflight path lookup confirms no deletion. An error from
+    rmdir or unlink is not classified as confirmed non-execution.
+
     Call once at application startup. The returned callable is sync and safe
     to reuse across calls.
 
@@ -113,6 +116,9 @@ def make_delete(engine: PolicyEngine) -> Callable:
 
 def make_write(engine: PolicyEngine) -> Callable:
     """Return a governed write skill bound to engine.
+
+    A known pre-write open failure signals ConfirmedNonExecution and
+    releases the SQLite hold. A later write error can have partial effects.
 
     Call once at application startup. The returned callable is sync and safe
     to reuse across calls.
@@ -184,6 +190,9 @@ def make_write(engine: PolicyEngine) -> Callable:
 
 def make_move(engine: PolicyEngine) -> Callable:
     """Return a governed move skill bound to engine.
+
+    A failed source lookup confirms no move. An error from shutil.move
+    can have partial effects and leaves the SQLite hold until expiry.
 
     Call once at application startup. The returned callable is sync and safe
     to reuse across calls.

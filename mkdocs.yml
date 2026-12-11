@@ -48,6 +48,9 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Stateful governance: stateful.md
+  - Stateful policy fields: policies.md
   - State stores: state-store.md
+  - Migration to 0.2.0: migration-0.2.0.md
   - Blog: blog/index.md
   - Contributing: contributing.md

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- SQLite-backed atomic reservations for workers sharing a local database,
+  caller-supplied retry keys, rolling amount windows, and call velocity.
+- Durable pending escalations with approval, rejection, editing, and
+  versioned executor bindings for resuming after restart.
+- Chained JSONL audit records for decisions, resolutions, settlements,
+  and replays, with a library verifier for retained records.
+- An explicit JSON-to-SQLite migration that preserves the original
+  balances and creates a byte-for-byte backup.
+
+### Changed
+
+- SQLite admission includes live holds. Concurrent requests that previously
+  passed a limit can now be refused; pending escalations hold capacity.
+  Read-only evaluation still does not reserve. Windows remain opt-in.
+- Existing unchained audit logs must be archived before starting a new
+  chain. See the [migration guide](docs/migration-0.2.0.md).
+
 ### Fixed
 
 - Charge, spend, send, and post now record usage after executor success, not

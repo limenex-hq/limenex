@@ -1,156 +1,100 @@
+<!-- --8<-- [start:overview] -->
 # Limenex
-### Deterministic stateful governance for AI agents and agentic systems
 
-The safety instructions in your agentic system live in the same context window as a prompt injection attack. One of them will win — and it won't always be yours.
+Limenex checks proposed actions against policy before an executor runs. Use it
+for cumulative limits on payments, file operations, messages, or your own
+governed skills. With the local SQLite store, processes on one machine check
+capacity and reserve it in one transaction. Two workers cannot both take the
+last available budget.
 
-Without an enforcement layer outside the model, a single malicious input can drain an account, exfiltrate credentials, or delete production data.
+- `ALLOW`: a freshly admitted call may run. Usage settles on confirmed success.
+- `BLOCK`: the call does not run and creates no hold.
+- `ESCALATE`: the governed call does not run. SQLite saves a pending request
+  and holds capacity while your application obtains a decision.
 
-**Limenex** is a deterministic enforcement layer between your agent and the real world. A lightweight policy engine that intercepts every consequential action before execution — blocking, escalating, or allowing it based on rules the model cannot override.
+Policies can use deterministic checks or a semantic evaluator you supply.
+Govern the call that reaches the executor: an advisory check alone does not
+reserve capacity, and Limenex does not intercept calls made outside the
+governed skill.
 
-*Stateful* by design, Limenex tracks cumulative state across calls — it catches the 50th $10 charge, not just a single \$500 one.
-
-Wire it once at startup. Zero changes to your agent logic or executors.
-
-```python
-# Wire once at startup — executor registry is invisible to the agent
-charge = make_charge(
-    policy_engine,
-    registry={
-        "stripe": charge_via_stripe,
-        "square": charge_via_square,
-    }
-)
-
-# Agent expresses intent in plain data — no executor knowledge required
-await charge(agent_id="agent-1", provider="stripe", amount=49.99, currency="USD")
-```
-### How it works
-AI agents are like employees at your organisation. They can think and innovate freely — but policies draw the line between what they can execute unilaterally and what requires sign-off. That's exactly how Limenex works: what actions are allowed, what requires human approval, and what is never permitted — defined in config, not in a prompt.
-
-```mermaid
-flowchart LR
-    A[🤖\nLLM Agent] -->|calls skill| B[⚙️ Limenex\nPolicy Engine]
-    B -->|ALLOW| C[✅\nExecutor runs]
-    B -->|BLOCK| D[🚫\nHard stop]
-    B -->|ESCALATE| E[👤\nHuman approval]
-    C --> F[🌐 \nReal World<br/>payments · files · \nAPIs · comms]
-```
-### Verdicts — ALLOW, BLOCK, or ESCALATE
-Every governed action produces exactly one of three verdicts:
-
-- **ALLOW** — the action proceeds immediately, no intervention
-- **BLOCK** — the action is hard-stopped, no override possible
-- **ESCALATE** — the action is paused and routed to a human approver
-
-The distinction between BLOCK and ESCALATE is intentional. Some limits should never be overridden — a hard no, regardless of context. Others represent a threshold where human judgment is appropriate, not a hard prohibition. You choose the verdict per rule, per skill.
-
-### Policies — deterministic or semantic
-
-Policies are defined as an ordered list and evaluated in sequence — the engine short-circuits on the first breach. Each policy produces one of the three verdicts above.
-
-**Deterministic policies** are hard, rule-based checks — cumulative (block if total spend exceeds \$50), per-call (block if a single charge exceeds \$500), or set-based (escalate if a write targets a protected directory).
-
-**Semantic policies** are natural language rules evaluated by a separate LLM you provide — "Escalate if the email tone appears aggressive." Same verdict system. No hidden calls. Your model, your rules.
-
-### Skills — only those that matter
-
-A skill is a governed wrapper around a single consequential action — charging a payment, writing a file, sending a message. Not every function call needs one. Only the ones that carry real risk.
-
-Skills are vendor-agnostic: `filesystem.write` is named after what it does, not which library executes it. You inject the executor; Limenex governs whether it runs.
-
----
 ## Quickstart
 
-Install Limenex:
+This example uses the 0.2.0 development branch. From a checkout of
+`0.2.0-stateful`, install it into your active Python environment:
 
 ```bash
-pip install limenex
+python -m pip install -e .
 ```
 
-Create `.limenex/policies.yaml`:
+In a fresh working directory, save this as `policies.yaml`:
 
 ```yaml
 finance.spend:
   policies:
     - type: deterministic
       dimension: spend_usd
-      operator: lt
-      value: 50.0
+      operator: lte
+      value: 50
       param: amount_usd
-      breach_verdict: ESCALATE
+      breach_verdict: BLOCK
 ```
 
-Validate it before wiring anything up:
-
-```bash
-python -m limenex validate
-# Valid: 1 skill, 1 policy (1 deterministic, 0 semantic)
-```
-
-The `validate` command loads your YAML through the same code path used at runtime, so any typo or misconfiguration surfaces immediately instead of on first agent call. Pass a path explicitly if yours lives elsewhere: `python -m limenex validate config/policies.yaml`.
-
-Wire up the skill at application startup:
+Validate it with `python -m limenex validate policies.yaml`. Save the
+following as `demo.py` beside the policy and run `python demo.py`:
 
 ```python
 import asyncio
-from limenex.core.engine import PolicyEngine, EscalationRequired
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
+from limenex.core.engine import BlockedError, PolicyEngine
 from limenex.core.policy_store import LocalFilePolicyStore
-from limenex.core.stores import LocalFileStateStore
+from limenex.core.sqlite_store import SQLiteStateStore
 from limenex.skills.finance import make_spend
 
-policy_store = LocalFilePolicyStore(".limenex/policies.yaml")
-state_store  = LocalFileStateStore(".limenex/state.json")
-engine       = PolicyEngine(
-    policy_store=policy_store, 
-    state_store=state_store,
-)
-
-# Your payment executor — injected once at startup
-async def my_payment_executor(amount_usd: float):
-    print(f"Payment of ${amount_usd:.2f} sent")
-
-spend = make_spend(
-    engine, 
-    registry={
-        "acme-payments": my_payment_executor,
-    }
-)
-
-# Expose to your LLM agent as a tool — plain data parameters only:
-# spend(service: str, amount_usd: float)
 
 async def main():
-    try:
-        await spend(agent_id="agent-1", service="acme-payments", amount_usd=30.0)   # ✓ runs
-        await spend(agent_id="agent-1", service="acme-payments", amount_usd=30.0)   # ✗ escalates
-    except EscalationRequired:
-        print("Action paused — agent-1 has hit the spend limit.")
+    async def pay(*, amount_usd):
+        print(f"Executor: ${amount_usd:.2f}")
+
+    # Use a fresh database on each run of this demo.
+    with TemporaryDirectory() as directory:
+        store = SQLiteStateStore(Path(directory) / "state.db")
+        engine = PolicyEngine(LocalFilePolicyStore("policies.yaml"), store)
+        spend = make_spend(engine, {"demo": pay})
+
+        await spend("research", "demo", 45)
+        try:
+            await spend("research", "demo", 10)
+        except BlockedError:
+            print("Blocked: $45 + $10 exceeds $50.")
+
+        print(f"Settled: ${store.get('research', 'spend_usd'):.2f}")
+
 
 asyncio.run(main())
 ```
 
-The first call executes and Limenex records `$30` against `agent-1` in `.limenex/state.json`. The second call never reaches the executor — the engine evaluates `$30 (recorded) + $30 (proposed) = $60`, sees it would breach the `< $50` limit, and raises `EscalationRequired` before execution.
+Expect one executor call for `$45.00`, a block, and a settled balance of
+`$45.00`. For persistent state, use a stable database path on local disk.
+If a provider times out after dispatch, expiry frees local capacity but
+does not prove the payment failed. Reconcile with the provider before
+starting another attempt.
 
-Open `.limenex/state.json` to inspect recorded state at any time:
+<!-- --8<-- [end:overview] -->
 
-```json
-{
-  "spend_usd": {
-    "agent-1": 30.0
-  }
-}
-```
+## Developer guides
 
-By default, `@engine.governed` raises on both `BLOCK` and `ESCALATE`. To handle
-a block in your agent loop while keeping escalation as an exception, use
-`@engine.governed("finance.spend", raise_on=("ESCALATE",))`. A blocked call
-returns an `EvaluationResult` without running the skill or recording state.
-Use `raise_on=()` to return both `BLOCK` and `ESCALATE` as `EvaluationResult`
-values. On `ALLOW`, the decorated skill still returns its own output.
+- [Stateful governance](docs/stateful.md):
+  retries, executor outcomes, and pending approvals.
+- [Stateful policy fields](docs/policies.md):
+  amount limits, rolling windows, and call limits.
+- [State stores](docs/state-store.md):
+  store selection and the atomic admission contract.
+- [Migration and rollback](docs/migration-0.2.0.md): import JSON balances and rotate an old audit log.
 
-> For full worked examples — agent intent, escalation handling, approval loop, and framework integration — see [`examples/langgraph_example.ipynb`](https://github.com/limenex-hq/limenex/tree/main/examples) (LangGraph) and [`examples/crewai_example.ipynb`](https://github.com/limenex-hq/limenex/tree/main/examples) (CrewAI multi-agent crew with per-agent spend limits).
- 
----
+For framework integration, see the [LangGraph and CrewAI examples](examples/).
+
 ## Contributing
 
 We welcome contributions — see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
