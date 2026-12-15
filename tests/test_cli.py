@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -163,3 +164,142 @@ def test_validate_ascii_streams(tmp_path, valid_policy):
         assert result.stderr.startswith("Invalid: ")
         assert result.stderr.removeprefix("Invalid: ").strip()
         assert "Traceback" not in result.stderr
+
+
+@pytest.fixture
+def audit_log(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / ".limenex" / "audit.log"
+    path.parent.mkdir()
+    with path.open("w", encoding="utf-8") as log:
+        for number in range(1, 24):
+            verdict = "ALLOW"
+            if number in (2, 9, 18, 22):
+                verdict = "BLOCK"
+            elif number == 21:
+                verdict = "ESCALATE"
+            entry = {
+                "timestamp": f"2026-01-{number:02d}T00:00:00Z",
+                "agent_id": "bot" if number in (2, 9, 18, 20, 23) else "bot-extra",
+                "skill_id": f"skill-{number}",
+                "verdict": verdict,
+                "kwargs": {"items": [{"id": number, "active": True}]},
+                "triggered_by": None if verdict == "ALLOW" else {"values": [1, 2]},
+                "reached_checks": ["ignored evidence"],
+                "prev_hash": "ignored predecessor",
+                "hash": "ignored hash",
+            }
+            print(json.dumps(entry), file=log)
+    return path
+
+
+def test_audit_default_tail(audit_log, capsys):
+    assert main(["audit"]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "\033" not in output.out
+    assert "ignored" not in output.out
+    header, *rows = output.out.splitlines()
+    columns = [
+        "timestamp",
+        "agent_id",
+        "skill_id",
+        "event",
+        "verdict",
+        "kwargs",
+        "triggered_by",
+    ]
+    assert header.split() == columns
+    assert [row.split()[2] for row in rows] == [f"skill-{i}" for i in range(4, 24)]
+    for row in rows:
+        cells = row.split()
+        assert len(cells) == len(columns)
+        assert cells[columns.index("event")] == "-"
+        for name, value in zip(columns, cells):
+            assert row.startswith(value, header.index(name))
+    assert rows[-2].endswith('{"items":[{"id":22,"active":true}]}  {"values":[1,2]}')
+    assert rows[-1].endswith('{"items":[{"id":23,"active":true}]}  -')
+
+
+def test_audit_distinguishes_events_for_one_call(audit_log, capsys):
+    entry = json.loads(audit_log.read_text(encoding="utf-8").splitlines()[0])
+    with audit_log.open("w", encoding="utf-8") as log:
+        for event in ("decision", "settlement"):
+            print(json.dumps({**entry, "event": event}), file=log)
+
+    assert main(["audit"]) == 0
+    header, *rows = capsys.readouterr().out.splitlines()
+    index = header.split().index("event")
+    assert [row.split()[index] for row in rows] == ["decision", "settlement"]
+
+
+def test_audit_settlement_with_null_kwargs(audit_log, capsys):
+    entry = json.loads(audit_log.read_text(encoding="utf-8").splitlines()[0])
+    entry.update(event="settlement", kwargs=None)
+    audit_log.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+
+    assert main(["audit"]) == 0
+    header, row = capsys.readouterr().out.splitlines()
+    assert row.split()[header.split().index("kwargs")] == "-"
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--agent", "bot", "--verdict", "BLOCK", "--tail", "2"], [9, 18]),
+        (["--agent", "bot"], [2, 9, 18, 20, 23]),
+        (["--verdict", "BLOCK"], [2, 9, 18, 22]),
+    ],
+)
+def test_audit_filters_before_tail(audit_log, capsys, args, expected):
+    assert main(["audit", *args]) == 0
+    rows = capsys.readouterr().out.splitlines()[1:]
+    assert [row.split()[2] for row in rows] == [f"skill-{i}" for i in expected]
+
+
+def test_audit_terminal_colors_only_padded_verdict(audit_log, monkeypatch, capsys):
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert main(["audit", "--tail", "3"]) == 0
+    header, escalate, block, allow = capsys.readouterr().out.splitlines()
+    assert "\033" not in header
+    assert "\033[33mESCALATE\033[0m  {" in escalate
+    assert "\033[31mBLOCK   \033[0m  {" in block
+    assert "\033[32mALLOW   \033[0m  {" in allow
+
+
+@pytest.mark.parametrize("args", [["--tail", "0"], ["--agent", "absent"]])
+def test_audit_empty_selection(audit_log, capsys, args):
+    assert main(["audit", *args]) == 0
+    output = capsys.readouterr()
+    assert output.out.strip() == "No matching audit entries."
+    assert output.err == ""
+
+
+@pytest.mark.parametrize(
+    "args", [["--tail", "-1"], ["--tail", "1.5"], ["--verdict", "allow"]]
+)
+def test_audit_invalid_arguments(args, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["audit", *args])
+    assert exc.value.code == 2
+    assert args[0] in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad_line", [b"{broken", b"[]", b"{}", b"\xff"])
+def test_audit_malformed_record(audit_log, capsys, bad_line):
+    with audit_log.open("ab") as log:
+        log.write(bad_line + b"\n")
+    assert main(["audit"]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "audit.log" in output.err
+    assert "line 24" in output.err
+
+
+def test_audit_missing_log_stays_absent(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["audit"]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "audit.log" in output.err
+    assert not (tmp_path / ".limenex").exists()
