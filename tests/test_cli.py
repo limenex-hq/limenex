@@ -200,16 +200,37 @@ def test_audit_default_tail(audit_log, capsys):
     assert "\033" not in output.out
     assert "ignored" not in output.out
     header, *rows = output.out.splitlines()
-    columns = ["timestamp", "agent_id", "skill_id", "verdict", "kwargs", "triggered_by"]
+    columns = [
+        "timestamp",
+        "agent_id",
+        "skill_id",
+        "event",
+        "verdict",
+        "kwargs",
+        "triggered_by",
+    ]
     assert header.split() == columns
     assert [row.split()[2] for row in rows] == [f"skill-{i}" for i in range(4, 24)]
     for row in rows:
         cells = row.split()
         assert len(cells) == len(columns)
+        assert cells[columns.index("event")] == "-"
         for name, value in zip(columns, cells):
             assert row.startswith(value, header.index(name))
     assert rows[-2].endswith('{"items":[{"id":22,"active":true}]}  {"values":[1,2]}')
     assert rows[-1].endswith('{"items":[{"id":23,"active":true}]}  -')
+
+
+def test_audit_distinguishes_events_for_one_call(audit_log, capsys):
+    entry = json.loads(audit_log.read_text(encoding="utf-8").splitlines()[0])
+    with audit_log.open("w", encoding="utf-8") as log:
+        for event in ("decision", "settlement"):
+            print(json.dumps({**entry, "event": event}), file=log)
+
+    assert main(["audit"]) == 0
+    header, *rows = capsys.readouterr().out.splitlines()
+    index = header.split().index("event")
+    assert [row.split()[index] for row in rows] == ["decision", "settlement"]
 
 
 def test_audit_settlement_with_null_kwargs(audit_log, capsys):

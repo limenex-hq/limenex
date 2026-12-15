@@ -19,6 +19,7 @@ _AUDIT_COLUMNS = (
     "timestamp",
     "agent_id",
     "skill_id",
+    "event",
     "verdict",
     "kwargs",
     "triggered_by",
@@ -127,7 +128,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                     if args.verdict is not None and record["verdict"] != args.verdict:
                         continue
                     rows.append(
-                        {name: _audit_cell(record[name]) for name in _AUDIT_COLUMNS}
+                        {name: _audit_cell(record.get(name)) for name in _AUDIT_COLUMNS}
                     )
                 except (ValueError, RecursionError) as exc:
                     print(
